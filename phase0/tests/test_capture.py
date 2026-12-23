@@ -48,8 +48,17 @@ class CaptureTests(unittest.TestCase):
         # capture.py sleeps between awaits; the sleeps are not under test.
         self.sleep = mock.patch("reticle0.capture.time.sleep", lambda *_: None)
         self.sleep.start()
+        self._mono = 0.0
+
+        def _monotonic() -> float:
+            self._mono += 0.2
+            return self._mono
+
+        self.monotonic = mock.patch("reticle0.capture.time.monotonic", side_effect=_monotonic)
+        self.monotonic.start()
 
     def tearDown(self) -> None:
+        self.monotonic.stop()
         self.sleep.stop()
         self.tmp.cleanup()
 
@@ -264,12 +273,12 @@ class CaptureTests(unittest.TestCase):
                 IDLE,
                 support.ok(["1/125", ["1\"", "20\"", "30\""]]),
                 support.ok([0]),
-                support.ok(['1"']),
+                *[support.ok(['1"']) for _ in range(15)],
             ]
         )
         result = capture_once(camera, self.recorder, shutter="20", set_shutter=True)
         self.assertEqual(result.outcome, "error")
-        self.assertTrue(any("readback mismatch" in n.lower() for n in result.notes))
+        self.assertTrue(any("pending/timeout" in n.lower() or "verification" in n.lower() for n in result.notes))
         self.assertNotIn("actTakePicture", [c["method"] for c in client.calls])
 
     def test_readback_failure_aborts_before_act(self) -> None:
@@ -278,12 +287,12 @@ class CaptureTests(unittest.TestCase):
                 IDLE,
                 support.ok(["1/125", ["1\"", "20\"", "30\""]]),
                 support.ok([0]),
-                support.error(403, "Forbidden"),
+                *[support.error(403, "Forbidden") for _ in range(15)],
             ]
         )
         result = capture_once(camera, self.recorder, shutter="20", set_shutter=True)
         self.assertEqual(result.outcome, "error")
-        self.assertTrue(any("readback failed" in n.lower() for n in result.notes))
+        self.assertTrue(any("verification failed" in n.lower() or "readback" in n.lower() for n in result.notes))
         self.assertNotIn("actTakePicture", [c["method"] for c in client.calls])
 
     def test_readback_ambiguous_aborts_before_act(self) -> None:
@@ -292,12 +301,35 @@ class CaptureTests(unittest.TestCase):
                 IDLE,
                 support.ok(["1/125", ["1\"", "20\"", "30\""]]),
                 support.ok([0]),
-                ambiguous("getShutterSpeed"),
+                *[ambiguous("getShutterSpeed") for _ in range(15)],
             ]
         )
         result = capture_once(camera, self.recorder, shutter="20", set_shutter=True)
         self.assertEqual(result.outcome, "ambiguous")
         self.assertNotIn("actTakePicture", [c["method"] for c in client.calls])
+
+
+    def test_readback_stale_then_correct_allows_capture(self) -> None:
+        # After stale-then-correct verification, capture should proceed past verification.
+        camera, client = camera_with(
+            [
+                IDLE,  # preflight
+                support.ok(["1/125", ["1\"", "20\"", "30\""]]),
+                support.ok([0]),
+                support.ok(['1"']),   # stale
+                support.ok(['20"']),  # correct
+                IDLE,  # fresh preflight before actTakePicture
+                support.ok([["http://img/2.JPG"]]),  # actTakePicture
+                support.ok([{"type": "cameraStatus", "cameraStatus": "IDLE"}]),
+                support.ok([{"type": "cameraStatus", "cameraStatus": "IDLE"}]),
+            ]
+        )
+        result = capture_once(camera, self.recorder, shutter="20", set_shutter=True)
+        methods = [c["method"] for c in client.calls]
+        self.assertEqual(methods.count("setShutterSpeed"), 1)
+        self.assertGreaterEqual(methods.count("getShutterSpeed"), 2)
+        self.assertIn("actTakePicture", methods)
+        self.assertNotIn("ambiguous", result.outcome)
 
 
 if __name__ == "__main__":

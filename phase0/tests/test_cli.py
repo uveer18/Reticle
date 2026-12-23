@@ -93,6 +93,7 @@ class CliExecutionTests(unittest.TestCase):
                 "getVersions": support.ok([["1.0"]]),
                 "getMethodTypes": support.method_types([]),
                 "getAvailableApiList": support.ok([[]]),
+                "getEvent": support.ok([{"type": "cameraStatus", "cameraStatus": "IDLE"}]),
                 "getAvailableIsoSpeedRate": support.ok([["AUTO", "100", "200"]]),
             }
         )
@@ -116,6 +117,8 @@ class CliExecutionTests(unittest.TestCase):
                 "getVersions": support.ok([["1.0"]]),
                 "getMethodTypes": support.method_types([]),
                 "getAvailableApiList": support.ok([[]]),
+                "getEvent": support.ok([{"type": "cameraStatus", "cameraStatus": "IDLE"}]),
+                "getAvailableIsoSpeedRate": support.ok([["AUTO", "100", "200"]]),
                 "setIsoSpeedRate": support.error(3, "Illegal Argument"),
             }
         )
@@ -234,6 +237,275 @@ class CliExecutionTests(unittest.TestCase):
                 code = run.cmd_rec_mode(args)
                 self.assertEqual(code, 4)
                 self.assertEqual(client.calls.count("startRecMode"), 1)
+
+
+    # ----------------------------------------------------------------- rec-mode init
+
+    def _idle_camera(self):
+        client = support.CannedClient({
+            "getVersions": support.ok([["1.0"]]),
+            "getMethodTypes": support.method_types([["startRecMode", [], ["int"], "1.0"]]),
+            "getAvailableApiList": support.ok([["startRecMode"]]),
+            "getEvent": support.ok([
+                {"type": "cameraStatus", "cameraStatus": "IDLE"},
+                {"type": "availableApiList", "names": ["startRecMode"]},
+            ]),
+        })
+        return run.SonyCamera(support.ENDPOINT, client=client), client
+
+    def test_ensure_recording_mode_already_idle_skips_start(self) -> None:
+        camera, client = self._idle_camera()
+        recorder = run.Recorder(Path(self.tmp.name) / "trace.jsonl")
+        res = run.ensure_recording_mode(camera, recorder)
+        self.assertTrue(res["ok"])
+        self.assertFalse(res["start_rec_mode_called"])
+        self.assertNotIn("startRecMode", client.calls)
+
+    def test_ensure_recording_mode_notready_starts_once_and_verifies(self) -> None:
+        events = iter([
+            support.ok([
+                {"type": "cameraStatus", "cameraStatus": "NotReady"},
+                {"type": "availableApiList", "names": ["startRecMode"]},
+            ]),
+            support.ok([
+                {"type": "cameraStatus", "cameraStatus": "IDLE"},
+                {"type": "availableApiList", "names": ["actTakePicture"]},
+            ]),
+        ])
+        client = support.CannedClient({
+            "getVersions": support.ok([["1.0"]]),
+            "getMethodTypes": support.method_types([["startRecMode", [], ["int"], "1.0"]]),
+            "getAvailableApiList": support.ok([["startRecMode"]]),
+            "getEvent": lambda _p: next(events),
+            "startRecMode": support.ok([0]),
+        })
+        camera = run.SonyCamera(support.ENDPOINT, client=client)
+        recorder = run.Recorder(Path(self.tmp.name) / "trace.jsonl")
+        with mock.patch("run.time.sleep", lambda *_: None), mock.patch("reticle0.verify.time.sleep", lambda *_: None):
+            res = run.ensure_recording_mode(camera, recorder)
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["start_rec_mode_called"])
+        self.assertEqual(client.calls.count("startRecMode"), 1)
+
+    def test_ensure_recording_mode_failure_aborts_no_retry(self) -> None:
+        client = support.CannedClient({
+            "getVersions": support.ok([["1.0"]]),
+            "getMethodTypes": support.method_types([["startRecMode", [], ["int"], "1.0"]]),
+            "getAvailableApiList": support.ok([["startRecMode"]]),
+            "getEvent": support.ok([
+                {"type": "cameraStatus", "cameraStatus": "NotReady"},
+                {"type": "availableApiList", "names": ["startRecMode"]},
+            ]),
+            "startRecMode": support.error(500, "Internal Error"),
+        })
+        camera = run.SonyCamera(support.ENDPOINT, client=client)
+        recorder = run.Recorder(Path(self.tmp.name) / "trace.jsonl")
+        with mock.patch("run.time.sleep", lambda *_: None), mock.patch("reticle0.verify.time.sleep", lambda *_: None):
+            res = run.ensure_recording_mode(camera, recorder)
+        self.assertFalse(res["ok"])
+        self.assertEqual(client.calls.count("startRecMode"), 1)
+
+    def test_ensure_recording_mode_ambiguous_aborts_no_retry(self) -> None:
+        client = support.CannedClient({
+            "getVersions": support.ok([["1.0"]]),
+            "getMethodTypes": support.method_types([["startRecMode", [], ["int"], "1.0"]]),
+            "getAvailableApiList": support.ok([["startRecMode"]]),
+            "getEvent": support.ok([
+                {"type": "cameraStatus", "cameraStatus": "NotReady"},
+                {"type": "availableApiList", "names": ["startRecMode"]},
+            ]),
+            "startRecMode": support.transport("startRecMode", transport_error="TimeoutError: timed out", timed_out=True),
+        })
+        camera = run.SonyCamera(support.ENDPOINT, client=client)
+        recorder = run.Recorder(Path(self.tmp.name) / "trace.jsonl")
+        with mock.patch("run.time.sleep", lambda *_: None), mock.patch("reticle0.verify.time.sleep", lambda *_: None):
+            res = run.ensure_recording_mode(camera, recorder)
+        self.assertFalse(res["ok"])
+        self.assertTrue(res["ambiguous"])
+        self.assertEqual(client.calls.count("startRecMode"), 1)
+
+    def test_cmd_probe_init_failure_aborts(self) -> None:
+        client = support.CannedClient({
+            "getVersions": support.ok([["1.0"]]),
+            "getMethodTypes": support.method_types([["startRecMode", [], ["int"], "1.0"]]),
+            "getAvailableApiList": support.ok([["startRecMode"]]),
+            "getEvent": support.ok([
+                {"type": "cameraStatus", "cameraStatus": "NotReady"},
+                {"type": "availableApiList", "names": ["startRecMode"]},
+            ]),
+            "startRecMode": support.error(500, "Internal Error"),
+        })
+        with mock.patch("run._resolve_endpoint", return_value=support.ENDPOINT):
+            with mock.patch("run.SonyCamera", return_value=run.SonyCamera(support.ENDPOINT, client=client)):
+                args = argparse.Namespace(endpoint=support.ENDPOINT, publish=False)
+                with mock.patch("run.time.sleep", lambda *_: None), mock.patch("reticle0.verify.time.sleep", lambda *_: None):
+                    code = run.cmd_probe(args)
+        self.assertEqual(code, 3)
+        self.assertEqual(client.calls.count("startRecMode"), 1)
+
+    # ----------------------------------------------------------------- cmd_set verification
+
+    def test_cmd_set_immediate_readback_verified(self) -> None:
+        client = support.CannedClient({
+            "getVersions": support.ok([["1.0"]]),
+            "getMethodTypes": support.method_types([]),
+            "getAvailableApiList": support.ok([[]]),
+            "getEvent": support.ok([{"type": "cameraStatus", "cameraStatus": "IDLE"}]),
+            "getAvailableIsoSpeedRate": support.ok([["AUTO", "100", "200"]]),
+            "setIsoSpeedRate": support.ok([0]),
+            "getIsoSpeedRate": support.ok(["100"]),
+        })
+        with mock.patch("run._resolve_endpoint", return_value=support.ENDPOINT):
+            with mock.patch("run.SonyCamera", return_value=run.SonyCamera(support.ENDPOINT, client=client)):
+                args = argparse.Namespace(endpoint=support.ENDPOINT, shutter=None, iso="100", fnumber=None, exposure_comp=None, dry_run=False)
+                with mock.patch("run.time.sleep", lambda *_: None), mock.patch("reticle0.verify.time.sleep", lambda *_: None):
+                    code = run.cmd_set(args)
+        self.assertEqual(code, 0)
+        self.assertEqual(client.calls.count("setIsoSpeedRate"), 1)
+        self.assertEqual(client.calls.count("getIsoSpeedRate"), 1)
+
+    def test_cmd_set_stale_then_correct_readback(self) -> None:
+        iso_reads = iter([support.ok(["200"]), support.ok(["100"])])
+        client = support.CannedClient({
+            "getVersions": support.ok([["1.0"]]),
+            "getMethodTypes": support.method_types([]),
+            "getAvailableApiList": support.ok([[]]),
+            "getEvent": support.ok([{"type": "cameraStatus", "cameraStatus": "IDLE"}]),
+            "getAvailableIsoSpeedRate": support.ok([["AUTO", "100", "200"]]),
+            "setIsoSpeedRate": support.ok([0]),
+            "getIsoSpeedRate": lambda _p: next(iso_reads),
+        })
+        with mock.patch("run._resolve_endpoint", return_value=support.ENDPOINT):
+            with mock.patch("run.SonyCamera", return_value=run.SonyCamera(support.ENDPOINT, client=client)):
+                args = argparse.Namespace(endpoint=support.ENDPOINT, shutter=None, iso="100", fnumber=None, exposure_comp=None, dry_run=False)
+                with mock.patch("run.time.sleep", lambda *_: None), mock.patch("reticle0.verify.time.sleep", lambda *_: None):
+                    code = run.cmd_set(args)
+        self.assertEqual(code, 0)
+        self.assertEqual(client.calls.count("setIsoSpeedRate"), 1)
+        self.assertEqual(client.calls.count("getIsoSpeedRate"), 2)
+
+    def test_cmd_set_readback_timeout_pending(self) -> None:
+        client = support.CannedClient({
+            "getVersions": support.ok([["1.0"]]),
+            "getMethodTypes": support.method_types([]),
+            "getAvailableApiList": support.ok([[]]),
+            "getEvent": support.ok([{"type": "cameraStatus", "cameraStatus": "IDLE"}]),
+            "getAvailableIsoSpeedRate": support.ok([["AUTO", "100", "200"]]),
+            "setIsoSpeedRate": support.ok([0]),
+            "getIsoSpeedRate": support.ok(["200"]),
+        })
+        ticks = iter([i * 0.2 for i in range(100)])
+        with mock.patch("run._resolve_endpoint", return_value=support.ENDPOINT):
+            with mock.patch("run.SonyCamera", return_value=run.SonyCamera(support.ENDPOINT, client=client)):
+                args = argparse.Namespace(endpoint=support.ENDPOINT, shutter=None, iso="100", fnumber=None, exposure_comp=None, dry_run=False)
+                with mock.patch("reticle0.verify.time.sleep", lambda *_: None), mock.patch("reticle0.verify.time.monotonic", side_effect=lambda: next(ticks)):
+                    code = run.cmd_set(args)
+        self.assertEqual(code, 3)
+        self.assertEqual(client.calls.count("setIsoSpeedRate"), 1)
+        self.assertGreater(client.calls.count("getIsoSpeedRate"), 1)
+
+    def test_cmd_set_readback_rpc_error(self) -> None:
+        client = support.CannedClient({
+            "getVersions": support.ok([["1.0"]]),
+            "getMethodTypes": support.method_types([]),
+            "getAvailableApiList": support.ok([[]]),
+            "getEvent": support.ok([{"type": "cameraStatus", "cameraStatus": "IDLE"}]),
+            "getAvailableIsoSpeedRate": support.ok([["AUTO", "100", "200"]]),
+            "setIsoSpeedRate": support.ok([0]),
+            "getIsoSpeedRate": support.error(403, "Forbidden"),
+        })
+        ticks = iter([i * 0.2 for i in range(100)])
+        with mock.patch("run._resolve_endpoint", return_value=support.ENDPOINT):
+            with mock.patch("run.SonyCamera", return_value=run.SonyCamera(support.ENDPOINT, client=client)):
+                args = argparse.Namespace(endpoint=support.ENDPOINT, shutter=None, iso="100", fnumber=None, exposure_comp=None, dry_run=False)
+                with mock.patch("reticle0.verify.time.sleep", lambda *_: None), mock.patch("reticle0.verify.time.monotonic", side_effect=lambda: next(ticks)):
+                    code = run.cmd_set(args)
+        self.assertEqual(code, 3)
+        self.assertEqual(client.calls.count("setIsoSpeedRate"), 1)
+
+    def test_cmd_set_readback_transport_failure(self) -> None:
+        client = support.CannedClient({
+            "getVersions": support.ok([["1.0"]]),
+            "getMethodTypes": support.method_types([]),
+            "getAvailableApiList": support.ok([[]]),
+            "getEvent": support.ok([{"type": "cameraStatus", "cameraStatus": "IDLE"}]),
+            "getAvailableIsoSpeedRate": support.ok([["AUTO", "100", "200"]]),
+            "setIsoSpeedRate": support.ok([0]),
+            "getIsoSpeedRate": support.transport("getIsoSpeedRate", transport_error="TimeoutError: timed out", timed_out=True),
+        })
+        ticks = iter([i * 0.2 for i in range(100)])
+        with mock.patch("run._resolve_endpoint", return_value=support.ENDPOINT):
+            with mock.patch("run.SonyCamera", return_value=run.SonyCamera(support.ENDPOINT, client=client)):
+                args = argparse.Namespace(endpoint=support.ENDPOINT, shutter=None, iso="100", fnumber=None, exposure_comp=None, dry_run=False)
+                with mock.patch("reticle0.verify.time.sleep", lambda *_: None), mock.patch("reticle0.verify.time.monotonic", side_effect=lambda: next(ticks)):
+                    code = run.cmd_set(args)
+        self.assertEqual(code, 3)
+        self.assertEqual(client.calls.count("setIsoSpeedRate"), 1)
+
+    def test_cmd_set_setter_failure_no_polling(self) -> None:
+        client = support.CannedClient({
+            "getVersions": support.ok([["1.0"]]),
+            "getMethodTypes": support.method_types([]),
+            "getAvailableApiList": support.ok([[]]),
+            "getEvent": support.ok([{"type": "cameraStatus", "cameraStatus": "IDLE"}]),
+            "getAvailableIsoSpeedRate": support.ok([["AUTO", "100", "200"]]),
+            "setIsoSpeedRate": support.error(500, "Internal Error"),
+            "getIsoSpeedRate": support.ok(["100"]),
+        })
+        with mock.patch("run._resolve_endpoint", return_value=support.ENDPOINT):
+            with mock.patch("run.SonyCamera", return_value=run.SonyCamera(support.ENDPOINT, client=client)):
+                args = argparse.Namespace(endpoint=support.ENDPOINT, shutter=None, iso="100", fnumber=None, exposure_comp=None, dry_run=False)
+                with mock.patch("run.time.sleep", lambda *_: None), mock.patch("reticle0.verify.time.sleep", lambda *_: None):
+                    code = run.cmd_set(args)
+        self.assertEqual(code, 3)
+        self.assertEqual(client.calls.count("setIsoSpeedRate"), 1)
+        self.assertEqual(client.calls.count("getIsoSpeedRate"), 0)
+
+    def test_cmd_set_exactly_one_setter_regardless_of_polling(self) -> None:
+        iso_reads = iter([support.ok(["200"]), support.ok(["200"]), support.ok(["100"])])
+        client = support.CannedClient({
+            "getVersions": support.ok([["1.0"]]),
+            "getMethodTypes": support.method_types([]),
+            "getAvailableApiList": support.ok([[]]),
+            "getEvent": support.ok([{"type": "cameraStatus", "cameraStatus": "IDLE"}]),
+            "getAvailableIsoSpeedRate": support.ok([["AUTO", "100", "200"]]),
+            "setIsoSpeedRate": support.ok([0]),
+            "getIsoSpeedRate": lambda _p: next(iso_reads),
+        })
+        with mock.patch("run._resolve_endpoint", return_value=support.ENDPOINT):
+            with mock.patch("run.SonyCamera", return_value=run.SonyCamera(support.ENDPOINT, client=client)):
+                args = argparse.Namespace(endpoint=support.ENDPOINT, shutter=None, iso="100", fnumber=None, exposure_comp=None, dry_run=False)
+                with mock.patch("run.time.sleep", lambda *_: None), mock.patch("reticle0.verify.time.sleep", lambda *_: None):
+                    code = run.cmd_set(args)
+        self.assertEqual(code, 0)
+        self.assertEqual(client.calls.count("setIsoSpeedRate"), 1)
+        self.assertEqual(client.calls.count("getIsoSpeedRate"), 3)
+
+    def test_cmd_set_shutter_iso_aperture_matching(self) -> None:
+        client = support.CannedClient({
+            "getVersions": support.ok([["1.0"]]),
+            "getMethodTypes": support.method_types([]),
+            "getAvailableApiList": support.ok([[]]),
+            "getEvent": support.ok([{"type": "cameraStatus", "cameraStatus": "IDLE"}]),
+            "getAvailableShutterSpeed": support.ok(["30\"", ["1\"", "20\"", "30\""]]),
+            "getAvailableIsoSpeedRate": support.ok(["100", ["100", "200"]]),
+            "getAvailableFNumber": support.ok(["2.8", ["2.8", "4"]]),
+            "setShutterSpeed": support.ok([0]),
+            "setIsoSpeedRate": support.ok([0]),
+            "setFNumber": support.ok([0]),
+            "getShutterSpeed": support.ok(['30"']),
+            "getIsoSpeedRate": support.ok(["100"]),
+            "getFNumber": support.ok(["2.8"]),
+        })
+        with mock.patch("run._resolve_endpoint", return_value=support.ENDPOINT):
+            with mock.patch("run.SonyCamera", return_value=run.SonyCamera(support.ENDPOINT, client=client)):
+                args = argparse.Namespace(endpoint=support.ENDPOINT, shutter="30", iso="100", fnumber="2.8", exposure_comp=None, dry_run=False)
+                with mock.patch("run.time.sleep", lambda *_: None), mock.patch("reticle0.verify.time.sleep", lambda *_: None):
+                    code = run.cmd_set(args)
+        self.assertEqual(code, 0)
+        self.assertEqual(client.calls.count("setShutterSpeed"), 1)
+        self.assertEqual(client.calls.count("setIsoSpeedRate"), 1)
+        self.assertEqual(client.calls.count("setFNumber"), 1)
 
 
 if __name__ == "__main__":

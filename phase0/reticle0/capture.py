@@ -20,6 +20,7 @@ from typing import Any
 from .events import EventStream
 from .recorder import Recorder
 from .sony import ERR_STILL_CAPTURING, SonyCamera, shutter_seconds
+from .verify import verify_setting
 
 
 @dataclass
@@ -149,42 +150,41 @@ def capture_once(
                 result.notes.append(f"setShutterSpeed rejected {resolved}: {applied.error}")
             return result
 
-        # The API notes the setting may still be in flight on the server.
-        time.sleep(0.35)
-        readback = camera.get_shutter_speed()
+        verification = verify_setting(
+            camera.get_shutter_speed,
+            expected=resolved,
+            matches=lambda observed, expected: observed == expected,
+            timeout_seconds=2.0,
+            interval_seconds=0.2,
+            sleep=time.sleep,
+            clock=time.monotonic,
+        )
         result.timeline.append(
             {
-                "phase": "shutter_readback",
+                "phase": "shutter_readback_verification",
                 "requested": resolved,
-                "ok": readback.ok,
-                "value": str((readback.result or [None])[0]) if readback.ok else None,
-                "error": readback.error,
-                "ambiguous": readback.is_ambiguous,
+                "status": verification.status,
+                "observed": verification.observed,
+                "attempts": [a.as_dict() for a in verification.attempts],
             }
         )
-        if not readback.ok:
-            if readback.is_ambiguous:
-                result.outcome = "ambiguous"
-                result.ambiguous_reason = (
-                    f"getShutterSpeed readback transport ambiguity: {readback.transport_error}"
-                )
+        if verification.observed is not None:
+            result.requested_shutter = verification.observed
+            if shutter_seconds(verification.observed) is not None:
+                expected_seconds = shutter_seconds(verification.observed)
+        if verification.status != "verified":
+            if verification.status == "readback_error":
+                result.outcome = "ambiguous" if any(a.ambiguous for a in verification.attempts) else "error"
+                if result.outcome == "ambiguous":
+                    result.ambiguous_reason = "Shutter readback ambiguous during verification"
                 result.notes.append(
-                    "Shutter readback was ambiguous; capture aborted before actTakePicture."
+                    f"Shutter readback verification failed: {verification.status}; capture aborted before actTakePicture."
                 )
             else:
                 result.outcome = "error"
-                result.notes.append(f"Shutter readback failed: {readback.error}")
-            return result
-
-        actual = str((readback.result or [None])[0])
-        result.requested_shutter = actual
-        if shutter_seconds(actual) is not None:
-            expected_seconds = shutter_seconds(actual)
-        if actual != resolved:
-            result.outcome = "error"
-            result.notes.append(
-                f"Shutter readback mismatch: requested {resolved!r}, camera reports {actual!r}"
-            )
+                result.notes.append(
+                    f"Shutter readback verification pending/timeout: observed={verification.observed!r}, expected={resolved!r}; capture aborted before actTakePicture."
+                )
             return result
 
     # Fresh preflight status check immediately before actTakePicture.

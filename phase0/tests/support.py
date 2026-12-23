@@ -106,3 +106,19 @@ class FakeSession:
 
 def always(value: Any) -> Callable[[Any], Any]:
     return lambda _params: value
+
+
+def ambiguous(method: str = "stub", *, transport_error: str = "timeout after 10s", timed_out: bool = True):
+    return RpcResult(
+        method=method,
+        endpoint=ENDPOINT,
+        http_status=200,
+        latency_ms=1.0,
+        payload=None,
+        transport_error=transport_error,
+        timed_out=timed_out,
+    )
+
+
+def transport(method: str = "stub", *, transport_error: str = "TimeoutError: timed out", timed_out: bool = True):
+    return ambiguous(method, transport_error=transport_error, timed_out=timed_out)

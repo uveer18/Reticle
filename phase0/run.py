@@ -21,6 +21,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -35,6 +36,7 @@ from reticle0.events import EventStream  # noqa: E402
 from reticle0.probe import render_markdown, run_probe  # noqa: E402
 from reticle0.recorder import Recorder  # noqa: E402
 from reticle0.sony import SonyCamera, match_option  # noqa: E402
+from reticle0.verify import verify_setting  # noqa: E402
 
 BANNER = "Reticle Phase 0 - Sony A7 II (ILCE-7M2) protocol investigation"
 
@@ -168,6 +170,104 @@ def _camera_for(args: argparse.Namespace, recorder: Recorder) -> SonyCamera | No
     return cam
 
 
+def ensure_recording_mode(camera: SonyCamera, recorder: Recorder) -> dict[str, object]:
+    """Ensure the camera is ready for recording/shooting commands.
+
+    Shared helper: checks current status/API availability, invokes
+    ``startRecMode`` at most once when required, and verifies readiness.
+    Never retries automatically. Returns a structured result.
+    """
+    camera.load_capabilities()
+    stream = EventStream(camera, recorder=recorder)
+    before = stream.snapshot()
+    status_before = (before.events.get("cameraStatus") or {}).get("cameraStatus")
+    available_now = (before.events.get("availableApiList") or {}).get("names")
+    if not isinstance(available_now, list):
+        available_now = camera.capabilities.available
+    available_now = [str(name) for name in available_now]
+
+    result: dict[str, object] = {
+        "ok": False,
+        "status_before": status_before,
+        "status_after": status_before,
+        "start_rec_mode_called": False,
+        "start_rec_mode_result": None,
+        "ambiguous": False,
+        "message": "",
+    }
+
+    if status_before == "IDLE":
+        result["ok"] = True
+        result["message"] = "Camera already IDLE; startRecMode not needed."
+        recorder.event("note", message=result["message"], camera_status=status_before)
+        return result
+
+    if status_before != "NotReady":
+        result["message"] = (
+            f"Camera status is {status_before!r}; expected 'IDLE' or 'NotReady' before recording-mode init."
+        )
+        recorder.event("note", message=result["message"], camera_status=status_before)
+        return result
+
+    supported = camera.capabilities.supports("startRecMode")
+    available = "startRecMode" in available_now or camera.capabilities.is_available("startRecMode")
+    if not supported or not available:
+        result["message"] = (
+            "Camera is NotReady but startRecMode is not supported/available; "
+            f"supported={supported} available={available}."
+        )
+        recorder.event("note", message=result["message"], camera_status=status_before)
+        return result
+
+    res = camera.start_rec_mode()
+    result["start_rec_mode_called"] = True
+    result["start_rec_mode_result"] = {
+        "ok": res.ok,
+        "http_status": res.http_status,
+        "latency_ms": round(res.latency_ms, 1),
+        "error": res.error,
+        "transport_error": res.transport_error,
+        "ambiguous": getattr(res, "is_ambiguous", False),
+    }
+
+    if getattr(res, "is_ambiguous", False) or not res.ok:
+        result["ambiguous"] = bool(getattr(res, "is_ambiguous", False))
+        result["message"] = (
+            "startRecMode failed or returned ambiguous transport outcome; "
+            "dependent operation aborted without retry."
+        )
+        recorder.event(
+            "note",
+            message=result["message"],
+            camera_status=status_before,
+            ambiguous=result["ambiguous"],
+            transport_error=res.transport_error,
+            error=res.error,
+        )
+        return result
+
+    # Verify readiness without retrying startRecMode.
+    deadline = time.monotonic() + 2.0
+    status_after = status_before
+    while time.monotonic() < deadline:
+        snap = stream.snapshot()
+        status_after = (snap.events.get("cameraStatus") or {}).get("cameraStatus")
+        result["status_after"] = status_after
+        if status_after == "IDLE":
+            result["ok"] = True
+            result["message"] = "startRecMode succeeded and camera became IDLE."
+            recorder.event("note", message=result["message"], camera_status=status_after)
+            return result
+        time.sleep(0.2)
+
+    result["status_after"] = status_after
+    result["message"] = (
+        f"startRecMode returned ok but camera did not become IDLE within 2.0s (status={status_after!r})."
+    )
+    recorder.event("note", message=result["message"], camera_status=status_after)
+    return result
+
+
 def cmd_probe(args: argparse.Namespace) -> int:
     print(BANNER)
     out = artifact_dir("probe")
@@ -176,6 +276,12 @@ def cmd_probe(args: argparse.Namespace) -> int:
     camera = _camera_for(args, recorder)
     if camera is None:
         return 2
+
+    rule("Recording mode initialization")
+    init = ensure_recording_mode(camera, recorder)
+    print(init["message"])
+    if not init["ok"]:
+        return 3
 
     rule("Read-only capability probe")
     report = run_probe(camera, recorder)
@@ -232,6 +338,12 @@ def cmd_events(args: argparse.Namespace) -> int:
     if camera is None:
         return 2
 
+    rule("Recording mode initialization")
+    init = ensure_recording_mode(camera, recorder)
+    print(init["message"])
+    if not init["ok"]:
+        return 3
+
     camera.load_capabilities()
     stream = EventStream(camera, recorder=recorder)
 
@@ -277,6 +389,12 @@ def cmd_capture(args: argparse.Namespace) -> int:
     camera = _camera_for(args, recorder)
     if camera is None:
         return 2
+
+    rule("Recording mode initialization")
+    init = ensure_recording_mode(camera, recorder)
+    print(init["message"])
+    if not init["ok"]:
+        return 3
 
     camera.load_capabilities()
     if not camera.capabilities.supports("actTakePicture"):
@@ -345,33 +463,66 @@ def cmd_set(args: argparse.Namespace) -> int:
     if camera is None:
         return 2
 
+    rule("Recording mode initialization")
+    init = ensure_recording_mode(camera, recorder)
+    print(init["message"])
+    if not init["ok"]:
+        return 3
+
     camera.load_capabilities()
 
-    shutter_options: list[str] = []
-    if args.shutter is not None:
-        resolved, shutter_options = _shutter_target(camera, args.shutter)
-        if shutter_options and resolved is None:
-            print(f"shutter {args.shutter} is not on offer. Available: {shutter_options}")
+    def _resolve_setting(label: str, value: str):
+        if label == "shutter":
+            resolved, options, err = camera.resolve_shutter_speed(value)
+        elif label == "iso":
+            resolved, options, err = camera.resolve_iso_speed_rate(value)
+        else:
+            resolved, options, err = camera.resolve_f_number(value)
+        if err is not None:
+            return None, options, err
+        return resolved, options, None
+
+    def _getter(label: str):
+        if label == "shutter":
+            return camera.get_shutter_speed
+        if label == "iso":
+            return camera.get_iso_speed_rate
+        return camera.get_f_number
+
+    def _setter(label: str, value: str):
+        if label == "shutter":
+            return camera.set_shutter_speed(value, validate=False)
+        if label == "iso":
+            return camera.set_iso_speed_rate(value, validate=False)
+        return camera.set_f_number(value, validate=False)
+
+    def _matches(_observed: str | None, expected: str) -> bool:
+        return _observed == expected
+
+    requested_settings = []
+    for label, value in (("shutter", args.shutter), ("iso", args.iso), ("fnumber", args.fnumber)):
+        if value is None:
+            continue
+        resolved, options, err = _resolve_setting(label, value)
+        if err is not None:
+            print(f"{label} validation failed: {err.error or err.transport_error}")
             return 3
-        if resolved and resolved != args.shutter:
-            print(f"shutter {args.shutter} -> {resolved} (camera's advertised form)")
-        args.shutter = resolved
+        if resolved is None:
+            print(f"{label} {value} is not on offer. Available: {options}")
+            return 3
+        if resolved != str(value):
+            print(f"{label} {value} -> {resolved} (camera's advertised form)")
+        requested_settings.append((label, resolved))
 
     if args.dry_run:
-        # Dry run still reads the option lists: that is the only way to know
-        # whether a requested value is legal before sending it.
-        for label, value, getter in (
-            ("shutter", args.shutter, camera.get_available_shutter_speed),
-            ("iso", args.iso, camera.get_available_iso_speed_rate),
-            ("fnumber", args.fnumber, camera.get_available_f_number),
-        ):
-            if value is None:
-                continue
-            if label == "shutter" and shutter_options:
-                options = shutter_options
+        for label, resolved in requested_settings:
+            if label == "shutter":
+                options = [str(item) for item in camera.available_options(camera.get_available_shutter_speed())]
+            elif label == "iso":
+                options = [str(item) for item in camera.available_options(camera.get_available_iso_speed_rate())]
             else:
-                options = [str(item) for item in camera.available_options(getter())]
-            print(f"would set {label}={value}; available ({len(options)}): {options}")
+                options = [str(item) for item in camera.available_options(camera.get_available_f_number())]
+            print(f"would set {label}={resolved}; available ({len(options)}): {options}")
         if args.exposure_comp is not None:
             print(f"would set exposure_compensation={args.exposure_comp}")
         print(f"trace: {out / 'trace.jsonl'}")
@@ -380,29 +531,45 @@ def cmd_set(args: argparse.Namespace) -> int:
     applied: list[str] = []
     failed: list[str] = []
 
-    if args.shutter is not None:
-        result = camera.set_shutter_speed(args.shutter)
-        print(f"setShutterSpeed({args.shutter}) -> {result.error or 'ok'}")
-        if result.ok:
-            applied.append(f"shutter={_read_back(camera.get_shutter_speed())}")
-        else:
-            failed.append(f"shutter ({result.error})")
+    for label, resolved in requested_settings:
+        method_name = {
+            "shutter": "setShutterSpeed",
+            "iso": "setIsoSpeedRate",
+            "fnumber": "setFNumber",
+        }[label]
+        setter_result = _setter(label, resolved)
+        setter_payload = {
+            "ok": setter_result.ok,
+            "http_status": setter_result.http_status,
+            "error": setter_result.error,
+            "transport_error": setter_result.transport_error,
+            "ambiguous": getattr(setter_result, "is_ambiguous", False),
+        }
+        print(f"{method_name}({resolved}) -> {setter_result.error or ('ok' if setter_result.ok else setter_result.transport_error)}")
+        if not setter_result.ok:
+            failed.append(f"{label} (setter failed)")
+            recorder.event("note", message="setter failed", label=label, setter=setter_payload)
+            continue
 
-    if args.iso is not None:
-        result = camera.set_iso_speed_rate(args.iso)
-        print(f"setIsoSpeedRate({args.iso}) -> {result.error or 'ok'}")
-        if result.ok:
-            applied.append(f"iso={_read_back(camera.get_iso_speed_rate())}")
+        verification = verify_setting(
+            _getter(label),
+            expected=resolved,
+            matches=_matches,
+            timeout_seconds=2.0,
+            interval_seconds=0.2,
+        )
+        verification.setter_result = setter_payload
+        recorder.event("note", message="setting verification", label=label, verification=verification.as_dict())
+        print(f"  readback: {verification.status} observed={verification.observed!r}")
+        for attempt in verification.attempts:
+            print(
+                f"    attempt {attempt.elapsed_ms:.0f}ms value={attempt.value!r} "
+                f"ok={attempt.ok} error={attempt.error} transport={attempt.transport_error!r}"
+            )
+        if verification.status == "verified":
+            applied.append(f"{label}={verification.observed}")
         else:
-            failed.append(f"iso ({result.error})")
-
-    if args.fnumber is not None:
-        result = camera.set_f_number(args.fnumber)
-        print(f"setFNumber({args.fnumber}) -> {result.error or 'ok'}")
-        if result.ok:
-            applied.append(f"fnumber={_read_back(camera.get_f_number())}")
-        else:
-            failed.append(f"fnumber ({result.error})")
+            failed.append(f"{label} ({verification.status})")
 
     if args.exposure_comp is not None:
         result = camera.set_exposure_compensation(args.exposure_comp)

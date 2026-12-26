@@ -342,14 +342,51 @@ def test_01_raw_gate(ctx: ValidationContext) -> CheckResult:
     )
 
 
+def _measure_comm_overhead(trace_path: Path) -> dict[str, float]:
+    """Separate snapshot RTT, session-init overhead, and per-frame communication overhead from JSONL trace.
+
+    Excludes ``actTakePicture`` and ``awaitTakePicture`` (which include exposure,
+    in-camera processing, and SD card saving) as well as pre-test shutter setup RPCs.
+    """
+    init_ms = 0.0
+    frame_ms = 0.0
+    in_session = False
+    in_running = False
+    for raw in trace_path.read_text(encoding="utf-8").splitlines():
+        try:
+            rec = json.loads(raw)
+        except ValueError:
+            continue
+        kind = rec.get("kind")
+        if kind == "rpc":
+            method = rec.get("method")
+            lat = float(rec.get("latency_ms") or 0.0)
+            if not in_session and method == "getApplicationInfo":
+                in_session = True
+            if in_session and not in_running:
+                init_ms += lat
+            elif in_running and method not in ("actTakePicture", "awaitTakePicture"):
+                frame_ms += lat
+        elif kind == "transition" and rec.get("machine") == "session":
+            if rec.get("dst") == "RUNNING":
+                in_running = True
+            elif rec.get("dst") in ("COMPLETED", "TERMINATED"):
+                in_running = False
+    return {
+        "session_init_comm_overhead_ms": round(init_ms, 1),
+        "frame_comm_overhead_ms": round(frame_ms, 1),
+        "total_comm_overhead_ms": round(init_ms + frame_ms, 1),
+    }
+
+
 def test_02_short_exposure(ctx: ValidationContext) -> CheckResult:
     rec = ctx.make_recorder("02-short-exposure")
     link = ctx.make_link(rec)
     _set_shutter_speed(link, "1/100", rec)
 
-    # Measure communication overhead via snapshot latency before & after capture
+    # Measure standalone snapshot RTT separately from full session/frame communication overhead
     t0 = time.monotonic()
-    snap_before = link.read_snapshot()
+    _ = link.read_snapshot()
     snap_ms = (time.monotonic() - t0) * 1000.0
 
     completed_frames = []
@@ -366,19 +403,24 @@ def test_02_short_exposure(ctx: ValidationContext) -> CheckResult:
 
     post_snap = link.read_snapshot()
     ready_after = post_snap.is_ready_for_capture
-    comm_overhead_s = snap_ms / 1000.0
+    overhead = _measure_comm_overhead(rec.path)
+    frame_overhead_s = overhead["frame_comm_overhead_ms"] / 1000.0
+    total_overhead_s = overhead["total_comm_overhead_ms"] / 1000.0
 
-    print(f"  outcome         : {summary.final_state.value} (ACK={summary.acknowledged})")
-    print(f"  elapsed_s       : {summary.elapsed_s:.3f} s")
-    print(f"  api_requests    : {summary.total_api_requests} (max/frame={summary.max_api_requests_per_frame})")
-    print(f"  snapshot RTT    : {snap_ms:.1f} ms (< 1000 ms target: {comm_overhead_s < 1.0})")
-    print(f"  post-save ready : status={post_snap.camera_status}, actTakePicture={'actTakePicture' in post_snap.available_apis}")
+    print(f"  outcome                : {summary.final_state.value} (ACK={summary.acknowledged})")
+    print(f"  elapsed_s              : {summary.elapsed_s:.3f} s")
+    print(f"  api_requests           : {summary.total_api_requests} (max/frame={summary.max_api_requests_per_frame})")
+    print(f"  snapshot RTT           : {snap_ms:.1f} ms")
+    print(f"  session init overhead  : {overhead['session_init_comm_overhead_ms']:.1f} ms")
+    print(f"  frame comm overhead    : {overhead['frame_comm_overhead_ms']:.1f} ms (< 1000 ms target: {frame_overhead_s < 1.0})")
+    print(f"  total comm overhead    : {overhead['total_comm_overhead_ms']:.1f} ms (< 1000 ms: {total_overhead_s < 1.0})")
+    print(f"  post-save ready        : status={post_snap.camera_status}, actTakePicture={'actTakePicture' in post_snap.available_apis}")
 
     ok = (
         summary.final_state is SessionState.COMPLETED
         and summary.acknowledged == 1
         and ready_after
-        and comm_overhead_s < 1.0
+        and frame_overhead_s < 1.0
     )
     return CheckResult(
         test_id="02-short-exposure",
@@ -393,6 +435,7 @@ def test_02_short_exposure(ctx: ValidationContext) -> CheckResult:
             "summary": summary.as_dict(),
             "frames": completed_frames,
             "snapshot_rtt_ms": round(snap_ms, 1),
+            **overhead,
             "post_save_status": post_snap.camera_status,
             "post_save_act_available": "actTakePicture" in post_snap.available_apis,
         },
@@ -820,14 +863,29 @@ def test_11_remove_sd_card(ctx: ValidationContext) -> CheckResult:
           f"critical={snap_no_card.critical_intervention_reason}")
 
     interventions: list[dict[str, Any]] = []
+    take_calls_before_reinsert = 0
+    card_reinserted = False
+    orig_take = link.take_picture
+
+    def _guarded_take(*, timeout: float = 40.0):
+        nonlocal take_calls_before_reinsert
+        if not card_reinserted:
+            take_calls_before_reinsert += 1
+        return orig_take(timeout=timeout)
+
+    link.take_picture = _guarded_take  # type: ignore[method-assign]
 
     def _sd_intervention(req: InterventionRequest) -> UserDecision:
+        nonlocal card_reinserted
         interventions.append(
             {"phase": req.phase, "critical": req.critical, "reason": req.reason}
         )
         print(f"\n  *** USER NOTIFICATION RECEIVED: critical={req.critical}, reason={req.reason} ***", flush=True)
         _action("RE-INSERT THE SD CARD INTO THE CAMERA NOW, wait 3 seconds, then choose [r]econnect.")
-        return _interactive_intervention(req)
+        decision = _interactive_intervention(req)
+        if decision is UserDecision.RECONNECT:
+            card_reinserted = True
+        return decision
 
     session = CaptureSession(
         link,
@@ -840,15 +898,22 @@ def test_11_remove_sd_card(ctx: ValidationContext) -> CheckResult:
     summary = session.run()
     ctx.expected_arw_shots += summary.acknowledged
 
-    print(f"  interventions : {len(interventions)} -> {interventions}")
-    print(f"  outcome       : {summary.final_state.value} (ACK={summary.acknowledged})")
+    print(f"  interventions             : {len(interventions)} -> {interventions}")
+    print(f"  shutter calls w/o SD card : {take_calls_before_reinsert} (must be 0)")
+    print(f"  outcome                   : {summary.final_state.value} (ACK={summary.acknowledged})")
 
-    ok = len(interventions) >= 1 and summary.final_state is SessionState.COMPLETED and summary.acknowledged == 1
+    ok = (
+        len(interventions) >= 1
+        and all(i["critical"] for i in interventions)
+        and take_calls_before_reinsert == 0
+        and summary.final_state is SessionState.COMPLETED
+        and summary.acknowledged == 1
+    )
     return CheckResult(
         test_id="11-remove-sd-card",
         title="Remove SD card while idle — verify user notification",
         checklist_items=["Remove SD card while idle — verify user notification"],
-        status="PASS" if ok else "OBSERVED",
+        status="PASS" if ok else "FAIL",
         details={
             "raw_storage_without_card": raw_storage_no_card,
             "snapshot_without_card": {
@@ -858,6 +923,7 @@ def test_11_remove_sd_card(ctx: ValidationContext) -> CheckResult:
                 "critical_reason": snap_no_card.critical_intervention_reason,
             },
             "interventions": interventions,
+            "shutter_calls_without_card": take_calls_before_reinsert,
             "summary": summary.as_dict(),
         },
         trace_file=rec.path.name,
@@ -967,7 +1033,10 @@ TESTS: tuple[TestSpec, ...] = (
     TestSpec(
         "03-long-exposure-30s",
         "Long exposure: 30 s (< 5 API requests) + IDLE/actTakePicture",
-        ["1 shutter actuation at 30 s (wait up to ~65 s if Long Exposure NR is enabled)."],
+        [
+            "Ensure 'Long Exposure NR' (LENR) is OFF in the camera menu (standard astro setting).",
+            "1 shutter actuation at 30 s (~35–40 s total with LENR OFF).",
+        ],
         test_03_long_exposure_30s,
     ),
     TestSpec(

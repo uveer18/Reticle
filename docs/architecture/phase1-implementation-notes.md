@@ -30,26 +30,45 @@ SSDP discovery, UPnP descriptor parsing, event flattening, and JSONL recording:
 3. **Post-ACK readiness faults (req 1.4.6)**: `LogicalFrame.acknowledge()` is called immediately upon capture acknowledgement, before `WAITING_READY` polling begins. A subsequent timeout, disconnect, contradictory status, or 20-call budget exhaustion in `WAITING_READY` records a diagnostic note and triggers recovery via `UNKNOWN` without invalidating `ACKNOWLEDGED`.
 4. **Exposure-aware capture deadline & immediate-40403 pacing**: `30.0 s + 2.5 * exposure_s` (defaults to `30.0 s` exposure if unknown), accommodating long-exposure noise reduction (LENR) while keeping a 30 s normal-path exposure under 5 API calls. If `awaitTakePicture` returns `40403` rapidly (`< 0.5 s`, non-blocking), `Policy.await_40403_pace` sleeps with exposure-aware backoff and a budget-preservation floor so the 20-call frame API budget is not prematurely exhausted.
 5. **Strict 60 s deadlines across blocking I/O**: Both `WAITING_READY` (`engine.py`) and `RecoveryManager` (`recovery.py`) cap every blocking network operation timeout to `remaining = deadline - clock.now()`, skip subsequent probes/rediscovery once expired, and reject late completions if a blocking call overshoots 60 s.
-6. **Critical storage overrides readiness**: `CameraSnapshot.is_ready_for_capture` requires `critical_intervention_reason is None`. Both Phase 0 simulator `storageInformation` (`status`) and real Sony `storageInformation` (`storageID == "No Media"`, `recordTarget == False`, `numberOfRecordableImages == 0`) override `IDLE + actTakePicture` and trigger immediate user suspension.
+6. **Critical storage overrides readiness**: `CameraSnapshot.is_ready_for_capture` requires `critical_intervention_reason is None`. Both Phase 0 simulator `storageInformation` (`status`) and real Sony `getEvent` `storageInformation` payloads — including the A7 II nested array at `result[10]` (`[{"type": "storageInformation", "storageID": "No Media", "recordTarget": true, "numberOfRecordableImages": -1}]`) — override `IDLE + actTakePicture` and trigger immediate user suspension without triggering the shutter.
 7. **Post-cancellation shutter guard**: `cancel_event` is checked before transaction entry, after stale readiness refresh, before shutter admission, inside recovery probes, and before frame retry loops so cancellation never admits another shutter.
-8. **Device-specific camera identity**: `CameraIdentity` extracts UPnP `<UDN>` / `<serialNumber>` and SSDP `USN` without modifying `phase0/reticle0/descriptor.py`. When stable device IDs are present, they must match across IP changes; downgrading from a stable ID to missing ID is rejected; without a stable ID, a different endpoint with the same model is never silently accepted.
+8. **Device-specific camera identity**: `CameraIdentity` extracts UPnP `<UDN>` / `<serialNumber>` and SSDP `USN` without modifying `phase0/reticle0/descriptor.py`. On the reference A7 II (`ILCE-7M2`), `UDN` (`uuid:000000001000-1010-8000-9E50D15C5474`) matches across Wi-Fi reconnections. When stable device IDs are present, they must match across IP changes; downgrading from a stable ID to missing ID is rejected; without a stable ID, a different endpoint with the same model is never silently accepted.
 9. **Pre-session RAW capture validation (NFR 9)**: `CaptureSession` validates/enforces RAW (`getAvailableStillQuality` / `setStillQuality` + readback / `getStillQuality` / `getEvent`) before `INITIALIZING -> RUNNING`. Because measured Sony A7 II (`Smart Remote Control SR/4.30`) firmware does not expose `stillQuality` over the API, sessions refuse to start unless RAW is explicitly confirmed on-camera (`raw_confirmed_on_camera=True` / `--raw-confirmed`), or `--allow-non-raw` is passed.
-10. **Bounded memory & complete API accounting**: `MemoryTrace(limit=...)` and `CaptureSession` failure records (`max_failure_records=2000`) use bounded `deque`s; `on_frame_completed` and `SessionSummary.max_api_requests_per_frame` capture full per-frame API consumption including post-ACK `WAITING_READY` polling.
+10. **Post-`startRecMode` readiness settling**: Real A7 II hardware takes ~1–2 s after `startRecMode` returns `ok` to transition from `NotReady` through intermediate `IDLE (nApi=29, actTakePicture=False)` to full `IDLE (nApi=68, actTakePicture=True)`. Both session initialization and `RecoveryManager` run a bounded settle poll (`rec_mode_settle_timeout_s = 4.0 s`, `interval = 0.4 s`) strictly inside the existing attempt and 60 s recovery deadline, without starting a new recovery attempt or resetting frame budgets.
+11. **Bounded memory & complete API accounting**: `MemoryTrace(limit=...)` and `CaptureSession` failure records (`max_failure_records=2000`) use bounded `deque`s; `on_frame_completed` and `SessionSummary.max_api_requests_per_frame` capture full per-frame API consumption including post-ACK `WAITING_READY` polling.
 
 ## Validation Boundary: Simulated vs. Physical Hardware
 
 ### Validated offline (deterministic & HTTP simulator)
 - All 5 state machine transition tables and illegal-transition guards.
 - Logical frame budgets (3 shutter attempts, 20 API calls, non-resettable across recovery).
-- Short and 30 s long-exposure capture paths (`< 5` normal-path API calls for 30 s exposure).
-- Stale readiness refresh (> 500 ms), contradictory camera state, capped exponential backoff (0.25 s -> 4.0 s, 60 s timeout).
+- Short and 30 s long-exposure capture paths (`< 5` normal-path API calls for 30 s exposure), plus exposure-aware pacing on repeated immediate `40403` responses.
+- Stale readiness refresh (> 500 ms), contradictory camera state, capped exponential backoff (0.25 s -> 4.0 s, strict 60 s deadline including blocking I/O).
 - Interval monotonic cadence, overrun slot-skipping without bursts, post-recovery rebase, immediate 5-item queue bound.
-- Cached-endpoint-first recovery, SSDP rediscovery with camera identity matching, 3-attempt / 60 s exhaustion, critical storage intervention, user reconnect/terminate, and mid-session cancellation.
-- 1,000-frame consecutive endurance sessions (interval with injected faults + immediate) and real HTTP integration against `phase0/reticle0/sim.py`.
+- Cached-endpoint-first recovery, SSDP rediscovery with device-specific `UDN`/`USN`/`serialNumber` matching, 3-attempt / strict 60 s window, bounded post-`startRecMode` settling, recorded A7 II nested `No Media` critical storage intervention, user reconnect/terminate, and mid-session / mid-refresh / mid-recovery cancellation.
+- 1,000-frame consecutive endurance sessions (interval with injected faults + immediate, measuring full post-ACK per-frame API calls) and real HTTP integration against `phase0/reticle0/sim.py`.
 
-### Remaining physical Sony A7 II hardware validation (not run; camera disconnected)
-1. Real RAW (`ARW` / `ARW+JPG`) capture verification on SD card across short and 30 s exposures.
-2. Live measurement of communication overhead (`< 1 s` target excluding exposure/processing/saving) over DIRECT- Wi-Fi.
-3. Live 30 s exposure API request count (`< 5` target) and `WAITING_READY` transition timing after `StillCapturing` / `StillSaving`.
-4. Physical Wi-Fi drop & reconnect recovery test (cached endpoint and SSDP rediscovery) and SD card removal (`No Media`) critical intervention test.
-5. Physical endurance run on battery/AC power with real A7 II firmware.
+### Physical Sony A7 II Hardware Validation (`artifacts/phase1-hw-20261226-180805/`)
+
+Validated on physical **Sony ILCE-7M2** (`Smart Remote Control SR/4.30 __SAK__`, API `2.1.4`, UDN `uuid:000000001000-1010-8000-9E50D15C5474`):
+
+- **Passed (13/16)**:
+  - `01-raw-gate`: blocked start with 0 shutters without explicit on-camera RAW confirmation (`UNSUPPORTED_BY_API`).
+  - `02-short-exposure` (`1/100 s`): `ACKNOWLEDGED` in 2 API calls; post-save `IDLE + actTakePicture=True`.
+    - **Snapshot RTT**: `111.1 ms` (`112.0 ms` wall-clock).
+    - **Per-frame communication overhead** (excluding `actTakePicture` exposure/processing/saving): `198.9 ms` (`< 1 s` target).
+    - **One-time session init communication overhead**: `683.8 ms` (`< 1 s`).
+    - **Total communication overhead** (session init + frame): `882.7 ms` (`< 1 s`).
+  - `04-immediate-5`: 5/5 `ACKNOWLEDGED` (`_DSC2232`–`_DSC2236`), max 3 API calls/frame.
+  - `05-interval-longer` (`3 x 8 s @ 1/100 s`): 3/3 `ACKNOWLEDGED`, dispatch gaps `8.008 s` and `8.001 s` (`missed=0`, `late=0`).
+  - `06-interval-shorter` (`3 x 3 s @ 5 s`): 3/3 `ACKNOWLEDGED`, 7 missed slots skipped with zero catch-up bursts (`13.954 s`, `14.051 s`).
+  - `07-cancel-waiting` & `08-cancel-during-exposure`: clean `TERMINATED`, zero extra shutter admitted (`take_calls=1`).
+  - `09-wifi-drop-idle`: detected `WinError 10065`, recovered across reconnect, verified matching `UDN`, F0002 `ACKNOWLEDGED`.
+  - `10-wifi-drop-exposure`: Wi-Fi dropped mid-15 s exposure -> F0001 finalized `AMBIGUOUS` (`shutter_attempts=1`, never retriggered) -> auto-recovered, verified matching `UDN`, rebased schedule, F0002 `ACKNOWLEDGED`.
+  - `12-manual-operation`: camera MENU temporarily hid `actTakePicture` (`nApi: 68 -> 53`) while `IDLE`; Reticle paused, recovered automatically upon exiting MENU, rebased, and completed remaining frames.
+  - `13-sd-card-arw-check`: confirmed actual `.ARW` files on SD card and zero duplicate capture from Test 10 (2 × 15 s files, 2 min apart).
+- **Targeted revalidation pending after Bug #1 & Bug #2 fixes (`--only 00,03,11`)**:
+  1. `00-ssdp-pair`: verify post-`startRecMode` settle reaches `IDLE + actTakePicture=True` cleanly.
+  2. `03-long-exposure-30s` with **Long Exposure NR = OFF**: initial run had LENR ON (`67.8 s` total -> 6 API calls due to Sony's 15 s firmware `40403` cadence; capture polling algorithm intentionally unchanged). Reverify `< 5` API requests with LENR OFF.
+  3. `11-remove-sd-card`: verify nested `storageInformation` (`storageID: "No Media"`) suspends capture and notifies the user with **0 shutter calls** before card reinsertion, then completes cleanly after reinsertion.
+- **Deferred (not run on hardware)**: 1,000-frame physical astro endurance, 9,999-frame limit, SD card full condition, other Sony bodies, multi-hour battery/thermal behavior.

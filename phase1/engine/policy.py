@@ -46,6 +46,11 @@ class Policy:
     unknown_exposure_s: float = 30.0
     # Upper bound on a single awaitTakePicture HTTP call.
     await_call_timeout_s: float = 60.0
+    # Exposure-aware pacing when awaitTakePicture returns 40403 rapidly
+    # (non-blocking) rather than parking on the camera.
+    await_min_block_s: float = 0.5
+    await_backoff_initial_s: float = 0.5
+    await_backoff_cap_s: float = 8.0
     # Timeout for a single readiness (status) read.
     status_timeout_s: float = 10.0
     # Delay before recovery attempt 1, 2, 3 within one episode.
@@ -74,6 +79,10 @@ class Policy:
                 raise ValueError(f"{name}={value} must be in (0, {ceiling}]")
         if not 0 < self.ready_backoff_initial_s <= self.ready_backoff_cap_s:
             raise ValueError("ready backoff must satisfy 0 < initial <= cap")
+        if not 0 < self.await_backoff_initial_s <= self.await_backoff_cap_s:
+            raise ValueError("await backoff must satisfy 0 < initial <= cap")
+        if self.await_min_block_s < 0:
+            raise ValueError("await_min_block_s must be non-negative")
         if len(self.recovery_attempt_delays_s) < self.recovery_max_attempts:
             raise ValueError("recovery_attempt_delays_s needs one delay per attempt")
         if any(delay < 0 for delay in self.recovery_attempt_delays_s):
@@ -87,6 +96,35 @@ class Policy:
     def ready_backoff(self, poll_index: int) -> float:
         """Delay before WAITING_READY poll ``poll_index`` (0-based)."""
         return min(self.ready_backoff_cap_s, self.ready_backoff_initial_s * (2 ** min(poll_index, 32)))
+
+    def await_40403_pace(
+        self,
+        streak: int,
+        *,
+        exposure_s: float | None,
+        elapsed_s: float,
+        remaining_deadline_s: float,
+        remaining_api_requests: int,
+    ) -> float:
+        """Exposure-aware sleep after a rapid (non-blocking) 40403 awaitTakePicture.
+
+        Prevents spin-exhausting the 20-call frame API budget before a long
+        exposure or dark-frame noise reduction finishes, while reserving calls
+        for post-ACK WAITING_READY polling.
+        """
+        if remaining_deadline_s <= 0:
+            return 0.0
+        backoff = min(self.await_backoff_cap_s, self.await_backoff_initial_s * (2 ** min(streak, 16)))
+        # Reserve up to 2 API calls for post-ACK WAITING_READY when possible.
+        usable_calls = max(1, remaining_api_requests - 2)
+        if exposure_s is not None and exposure_s > 0 and elapsed_s < exposure_s:
+            rem_exp = exposure_s - elapsed_s
+            pace = min(rem_exp, max(backoff, rem_exp / 3.0))
+            if usable_calls <= 4:
+                pace = max(pace, remaining_deadline_s / usable_calls)
+        else:
+            pace = max(backoff, remaining_deadline_s / usable_calls)
+        return min(pace, remaining_deadline_s)
 
 
 DEFAULT_POLICY = Policy()

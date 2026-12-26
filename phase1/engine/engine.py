@@ -332,6 +332,7 @@ class CaptureEngine:
         # from here onward MUST classify the frame as AMBIGUOUS (never retrigger).
         return self._await_long_exposure(
             frame,
+            started=started,
             capture_deadline=capture_deadline,
             on_acknowledged=on_acknowledged,
             cancel_event=cancel_event,
@@ -341,11 +342,13 @@ class CaptureEngine:
         self,
         frame: LogicalFrame,
         *,
+        started: float,
         capture_deadline: float,
         on_acknowledged: Callable[[LogicalFrame], None] | None,
         cancel_event: threading.Event | None,
     ) -> CaptureStepResult:
         await_calls = 0
+        fast_40403_streak = 0
         while True:
             now = self._clock.now()
             if now >= capture_deadline:
@@ -382,9 +385,11 @@ class CaptureEngine:
                 frame_id=frame.frame_id,
                 await_call=await_calls,
             )
-            remaining = capture_deadline - self._clock.now()
-            call_timeout = min(self._policy.await_call_timeout_s, max(1.0, remaining))
+            call_started = self._clock.now()
+            remaining = capture_deadline - call_started
+            call_timeout = min(self._policy.await_call_timeout_s, max(0.001, remaining))
             awaited = self._camera.await_picture(timeout=call_timeout)
+            call_elapsed = self._clock.now() - call_started
 
             if awaited.outcome is ShutterCallOutcome.ACKNOWLEDGED:
                 return self._handle_acknowledged(
@@ -395,7 +400,6 @@ class CaptureEngine:
                 )
 
             if awaited.outcome is ShutterCallOutcome.STILL_CAPTURING:
-                # Continue awaiting; small pause if clock didn't advance, bounded by deadline.
                 if cancel_event is not None and cancel_event.is_set():
                     reason = "cancelled while exposure still running"
                     frame.mark_ambiguous(reason)
@@ -408,6 +412,32 @@ class CaptureEngine:
                         reason=reason,
                         shutter_attempted=True,
                     )
+                if call_elapsed < self._policy.await_min_block_s:
+                    now_after = self._clock.now()
+                    pace_s = self._policy.await_40403_pace(
+                        fast_40403_streak,
+                        exposure_s=self._last_exposure_s,
+                        elapsed_s=now_after - started,
+                        remaining_deadline_s=max(0.0, capture_deadline - now_after),
+                        remaining_api_requests=frame.remaining_api_requests,
+                    )
+                    fast_40403_streak += 1
+                    if pace_s > 0:
+                        self._clock.sleep(pace_s, wake=cancel_event)
+                        if cancel_event is not None and cancel_event.is_set():
+                            reason = "cancelled while exposure still running"
+                            frame.mark_ambiguous(reason)
+                            self._sm.transition(EngineState.UNKNOWN, reason, frame_id=frame.frame_id)
+                            return CaptureStepResult(
+                                frame_id=frame.frame_id,
+                                frame_state=frame.state,
+                                engine_state=self._sm.state,
+                                needs_recovery=False,
+                                reason=reason,
+                                shutter_attempted=True,
+                            )
+                else:
+                    fast_40403_streak = 0
                 continue
 
             # Any error or transport ambiguity after 40403 is AMBIGUOUS because

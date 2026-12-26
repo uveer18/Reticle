@@ -259,6 +259,66 @@ class CaptureEngineTests(unittest.TestCase):
         self.assertFalse(res.needs_recovery)
         self.assertEqual(len(clock.sleeps), 1)
 
+    def test_repeated_immediate_40403_uses_exposure_aware_pacing_without_budget_exhaustion(self) -> None:
+        """Audit finding 1: immediate 40403 responses must not spin-exhaust the 20-call budget."""
+        clock = FakeClock(0.0)
+        cam = SimulatedCameraLink(
+            clock,
+            shutter_speed='30"',
+            exposure_s=30.0,
+            act_duration_s=0.02,
+            await_duration_s=0.01,
+            snapshot_duration_s=0.01,
+        )
+        cam.take_script.append(ShutterResponse(outcome=ShutterCallOutcome.STILL_CAPTURING, error_code=40403))
+
+        # Camera returns immediate 40403 until virtual t >= 30.0s, then acknowledges.
+        def _await_until_30s(*, timeout: float = 60.0) -> ShutterResponse:
+            clock.advance(0.01)
+            if clock.now() < 30.0:
+                return ShutterResponse(outcome=ShutterCallOutcome.STILL_CAPTURING, error_code=40403)
+            return ShutterResponse(
+                outcome=ShutterCallOutcome.ACKNOWLEDGED,
+                postview_urls=("http://cam/IMG0001.JPG",),
+            )
+
+        cam.await_picture = _await_until_30s  # type: ignore[method-assign]
+
+        engine = CaptureEngine(cam, clock=clock)
+        engine.verify_readiness()
+        frame = LogicalFrame("F0001", 1, now=clock.now)
+        res = engine.execute_capture(frame)
+
+        self.assertEqual(res.frame_state, FrameState.ACKNOWLEDGED)
+        self.assertEqual(res.engine_state, EngineState.IDLE)
+        self.assertGreaterEqual(clock.now(), 30.0)
+        self.assertLess(frame.api_requests, 20)
+        self.assertGreater(len(clock.sleeps), 0)
+
+    def test_immediate_40403_hits_capture_deadline_rather_than_burning_budget_early(self) -> None:
+        """Audit finding 1: continuous immediate 40403 should hit the exposure-aware deadline, not exhaust budget at t<5s."""
+        clock = FakeClock(0.0)
+        cam = SimulatedCameraLink(
+            clock,
+            shutter_speed='30"',
+            exposure_s=30.0,
+            act_duration_s=0.02,
+            await_duration_s=0.01,
+        )
+        cam.take_script.append(ShutterResponse(outcome=ShutterCallOutcome.STILL_CAPTURING, error_code=40403))
+        cam.await_picture = lambda *, timeout=60.0: (  # type: ignore[method-assign]
+            clock.advance(0.01) and ShutterResponse(outcome=ShutterCallOutcome.STILL_CAPTURING, error_code=40403)
+        )
+
+        engine = CaptureEngine(cam, clock=clock)
+        engine.verify_readiness()
+        frame = LogicalFrame("F0001", 1, now=clock.now)
+        res = engine.execute_capture(frame)
+
+        self.assertEqual(res.frame_state, FrameState.AMBIGUOUS)
+        self.assertGreaterEqual(clock.now(), 100.0)  # exposure-aware deadline = 30 + 2.5*30 = 105s
+        self.assertLessEqual(frame.api_requests, 20)
+
 
 if __name__ == "__main__":
     unittest.main()

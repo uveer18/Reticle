@@ -391,6 +391,11 @@ class CaptureSession:
         recovered_during_frame = False
 
         while True:
+            if self._cancel_event.is_set():
+                self._resolve_in_flight_on_terminate(frame, self._termination_reason or "cancelled")
+                self._terminate(self._termination_reason or "cancelled")
+                return False
+
             step = self.engine.execute_capture(
                 frame,
                 on_acknowledged=self._on_engine_acknowledged,
@@ -401,11 +406,18 @@ class CaptureSession:
                 self._finalize_frame_accounting(frame)
 
             if not step.needs_recovery:
+                if self._cancel_event.is_set():
+                    if not frame.is_finalized:
+                        self._resolve_in_flight_on_terminate(
+                            frame, self._termination_reason or step.reason or "cancelled"
+                        )
+                    else:
+                        self._accumulate_frame_metrics(frame)
+                    if self.finalized_count < self._target_frames or frame.state is FrameState.FAILED:
+                        self._terminate(self._termination_reason or step.reason or "cancelled")
+                        return False
+                    return True
                 self._accumulate_frame_metrics(frame)
-                # Normal completion (or cancellation handled below)
-                if self._cancel_event.is_set() and self.finalized_count < self._target_frames:
-                    self._terminate(self._termination_reason or "cancelled")
-                    return False
                 if recovered_during_frame and self.finalized_count < self._target_frames:
                     self.scheduler.rebase(immediate_next=False)
                     self.scheduler.start()
@@ -441,7 +453,11 @@ class CaptureSession:
                 self.scheduler.start()
                 return True
 
-            # Frame is still PENDING: retry ONLY if budgets permit (never reset!).
+            # Frame is still PENDING: retry ONLY if not cancelled and budgets permit (never reset!).
+            if self._cancel_event.is_set():
+                self._resolve_in_flight_on_terminate(frame, self._termination_reason or "cancelled")
+                self._terminate(self._termination_reason or "cancelled")
+                return False
             if frame.can_attempt_shutter:
                 if step.retryable_rejection:
                     frame.record_retry(step.reason)

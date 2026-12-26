@@ -214,6 +214,16 @@ class CaptureEngine:
         on_acknowledged: Callable[[LogicalFrame], None] | None,
         cancel_event: threading.Event | None,
     ) -> CaptureStepResult:
+        if cancel_event is not None and cancel_event.is_set():
+            return CaptureStepResult(
+                frame_id=frame.frame_id,
+                frame_state=frame.state,
+                engine_state=self._sm.state,
+                needs_recovery=False,
+                reason="cancelled before shutter",
+                shutter_attempted=False,
+            )
+
         if self._sm.state is not EngineState.IDLE:
             return CaptureStepResult(
                 frame_id=frame.frame_id,
@@ -259,6 +269,26 @@ class CaptureEngine:
                         or f"readiness lost (status={snap.camera_status!r})"
                     ),
                 )
+            if cancel_event is not None and cancel_event.is_set():
+                return CaptureStepResult(
+                    frame_id=frame.frame_id,
+                    frame_state=frame.state,
+                    engine_state=self._sm.state,
+                    needs_recovery=False,
+                    reason="cancelled during readiness refresh",
+                    shutter_attempted=False,
+                )
+
+        # Final guard before shutter admission
+        if cancel_event is not None and cancel_event.is_set():
+            return CaptureStepResult(
+                frame_id=frame.frame_id,
+                frame_state=frame.state,
+                engine_state=self._sm.state,
+                needs_recovery=False,
+                reason="cancelled before shutter",
+                shutter_attempted=False,
+            )
 
         # Admit capture: IDLE -> CAPTURING
         self._readiness_verified_at = None

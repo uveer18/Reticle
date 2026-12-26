@@ -331,6 +331,78 @@ class CaptureSessionIntegrationTests(unittest.TestCase):
         self.assertEqual(summary.acknowledged, 2)
         self.assertEqual(summary.recovery_attempts, 1)  # only the user-authorized reconnect attempt
 
+    def test_cancellation_during_readiness_refresh_terminates_without_shutter(self) -> None:
+        """Audit finding 4: cancellation arriving during stale readiness refresh must prevent shutter."""
+        clock = FakeClock(0.0)
+        cam = SimulatedCameraLink(clock)
+        session: CaptureSession | None = None
+
+        # Init ready, F0001 WAITING_READY ready, then before F0002 (5s later, stale) refresh triggers cancel
+        cam.snapshot_script.append(ready_snapshot())  # init
+        cam.snapshot_script.append(ready_snapshot())  # WAITING_READY for F0001
+
+        def _refresh_and_cancel():
+            assert session is not None
+            session.cancel("cancelled during refresh")
+            return ready_snapshot()
+
+        cam.snapshot_script.append(_refresh_and_cancel)  # stale refresh for F0002
+
+        session = CaptureSession(
+            cam,
+            target_frames=3,
+            mode=SchedulerMode.INTERVAL,
+            interval_s=5.0,
+            clock=clock,
+        )
+        summary = session.run()
+
+        self.assertEqual(summary.final_state, SessionState.TERMINATED)
+        self.assertEqual(cam.shots_taken, 1)
+        self.assertEqual(summary.acknowledged, 1)
+        self.assertEqual(summary.failed, 1)  # unattempted F0002 resolved cleanly on termination
+
+    def test_cancellation_during_recovery_probe_prevents_retry_shutter(self) -> None:
+        """Audit finding 4: cancellation arriving during recovery verification must prevent retry shutter."""
+        clock = FakeClock(0.0)
+        cam = SimulatedCameraLink(clock)
+        session: CaptureSession | None = None
+        take_calls = 0
+
+        orig_take = cam.take_picture
+
+        def _take_once_retryable(*, timeout: float = 40.0) -> ShutterResponse:
+            nonlocal take_calls
+            take_calls += 1
+            if take_calls == 1:
+                return ShutterResponse(outcome=ShutterCallOutcome.DEFINITIVE_RETRYABLE, error_code=51)
+            return orig_take(timeout=timeout)
+
+        cam.take_picture = _take_once_retryable  # type: ignore[method-assign]
+        cam.snapshot_script.append(ready_snapshot())  # init
+
+        def _cancel_during_recovery_readiness():
+            assert session is not None
+            session.cancel("cancelled during recovery")
+            return ready_snapshot()
+
+        cam.snapshot_script.append(_cancel_during_recovery_readiness)
+
+        session = CaptureSession(
+            cam,
+            target_frames=2,
+            mode=SchedulerMode.INTERVAL,
+            interval_s=5.0,
+            clock=clock,
+        )
+        summary = session.run()
+
+        self.assertEqual(summary.final_state, SessionState.TERMINATED)
+        self.assertEqual(take_calls, 1)  # retry shutter MUST NOT be admitted after cancel
+        self.assertEqual(session.recovery.state, RecoveryState.TERMINATED)
+        self.assertEqual(session.scheduler.state, SchedulerState.INACTIVE)
+        self.assertEqual(summary.failed, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

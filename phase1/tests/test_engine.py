@@ -390,6 +390,44 @@ class CaptureEngineTests(unittest.TestCase):
         self.assertEqual(res.engine_state, EngineState.UNKNOWN)
         self.assertIsNotNone(res.critical_intervention)
 
+    def test_cancellation_before_capture_prevents_shutter_admission(self) -> None:
+        """Audit finding 4: pre-cancelled execution must never admit a shutter."""
+        clock = FakeClock(0.0)
+        cam = SimulatedCameraLink(clock)
+        engine = CaptureEngine(cam, clock=clock)
+        engine.verify_readiness()
+
+        cancel = threading.Event()
+        cancel.set()
+        frame = LogicalFrame("F0001", 1, now=clock.now)
+        res = engine.execute_capture(frame, cancel_event=cancel)
+
+        self.assertFalse(res.shutter_attempted)
+        self.assertEqual(frame.shutter_attempts, 0)
+        self.assertEqual(cam.shots_taken, 0)
+
+    def test_cancellation_during_stale_readiness_refresh_prevents_shutter_admission(self) -> None:
+        """Audit finding 4: cancellation during readiness refresh must prevent entering CAPTURING."""
+        clock = FakeClock(0.0)
+        cam = SimulatedCameraLink(clock)
+        engine = CaptureEngine(cam, clock=clock)
+        engine.verify_readiness()
+        clock.advance(1.0)  # readiness now stale
+
+        cancel = threading.Event()
+
+        def _refresh_then_cancel() -> CameraSnapshot:
+            cancel.set()
+            return ready_snapshot()
+
+        cam.snapshot_script.append(_refresh_then_cancel)
+        frame = LogicalFrame("F0001", 1, now=clock.now)
+        res = engine.execute_capture(frame, cancel_event=cancel)
+
+        self.assertFalse(res.shutter_attempted)
+        self.assertEqual(frame.shutter_attempts, 0)
+        self.assertEqual(cam.shots_taken, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

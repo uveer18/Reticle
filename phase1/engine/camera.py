@@ -419,26 +419,54 @@ def _classify_storage_slot(slot: dict[str, Any]) -> str | None:
     return None
 
 
-def _extract_storage_status(events_map: dict[str, dict[str, Any]]) -> str | None:
+def _extract_storage_slots(
+    result_payload: Any,
+    events_map: dict[str, dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Collect storageInformation slot dicts from both flat and nested Sony getEvent shapes.
+
+    Real Sony cameras (e.g. A7 II getEvent v1.x) place ``storageInformation`` as
+    a nested array element (``result[10] = [{"type": "storageInformation", ...}]``),
+    which ``phase0.reticle0.events.flatten`` intentionally skips because it only
+    indexes top-level dicts. Phase 0's simulator uses a top-level dict wrapping a
+    ``storageInformation`` list. Both shapes are handled here without altering Phase 0.
+    """
+    slots: list[dict[str, Any]] = []
+    if isinstance(result_payload, list):
+        for entry in result_payload:
+            if isinstance(entry, list):
+                for item in entry:
+                    if isinstance(item, dict) and item.get("type") == "storageInformation":
+                        slots.append(item)
+    if slots:
+        return slots
+
     storage_obj = events_map.get("storageInformation")
     if not isinstance(storage_obj, dict):
+        return []
+    nested = storage_obj.get("storageInformation")
+    if isinstance(nested, list) and nested:
+        return [slot for slot in nested if isinstance(slot, dict)]
+    return [storage_obj]
+
+
+def _extract_storage_status(
+    events_map: dict[str, dict[str, Any]],
+    *,
+    raw_result: Any = None,
+) -> str | None:
+    slots = _extract_storage_slots(raw_result, events_map)
+    if not slots:
         return None
-    slots = storage_obj.get("storageInformation")
-    if isinstance(slots, list) and slots:
-        slot_statuses = [
-            _classify_storage_slot(slot)
-            for slot in slots
-            if isinstance(slot, dict)
-        ]
-        # Prefer any healthy recordable slot when multiple slots exist; otherwise report critical.
-        for s in slot_statuses:
-            if s is not None and s not in CRITICAL_STORAGE_STATUSES:
-                return s
-        for s in slot_statuses:
-            if s is not None:
-                return s
-        return None
-    return _classify_storage_slot(storage_obj)
+    slot_statuses = [_classify_storage_slot(slot) for slot in slots]
+    # Prefer any healthy recordable slot when multiple slots exist; otherwise report critical.
+    for s in slot_statuses:
+        if s is not None and s not in CRITICAL_STORAGE_STATUSES:
+            return s
+    for s in slot_statuses:
+        if s is not None:
+            return s
+    return None
 
 
 def _extract_shutter_speed(events_map: dict[str, dict[str, Any]]) -> str | None:
@@ -773,7 +801,7 @@ class SonyCameraLink:
 
         shoot_mode_val = (events_map.get("shootMode") or {}).get("currentShootMode")
         shoot_mode = str(shoot_mode_val) if shoot_mode_val is not None else None
-        storage_status = _extract_storage_status(events_map)
+        storage_status = _extract_storage_status(events_map, raw_result=res.result)
         shutter_str = _extract_shutter_speed(events_map)
         exp_s = shutter_seconds(shutter_str) if shutter_str is not None else None
         still_quality = _extract_still_quality(events_map)

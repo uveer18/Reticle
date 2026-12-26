@@ -122,12 +122,21 @@ def _set_shutter_speed(link: SonyCameraLink, target: str, recorder: Recorder) ->
     return cur_str is not None, str(cur_str or target)
 
 
-def _dump_raw_event_storage(link: SonyCameraLink, recorder: Recorder) -> dict[str, Any] | None:
+def _dump_raw_event_storage(link: SonyCameraLink, recorder: Recorder) -> Any:
     """Capture raw ``storageInformation`` event JSON from the camera for forensic logging."""
     cam = SonyCamera(link.endpoint, recorder=recorder)
     res = cam.get_event(polling=False, timeout=10.0)
     if not res.ok:
         return {"_error": res.error_message or res.transport_error}
+    if isinstance(res.result, list):
+        nested: list[dict[str, Any]] = []
+        for entry in res.result:
+            if isinstance(entry, list):
+                for item in entry:
+                    if isinstance(item, dict) and item.get("type") == "storageInformation":
+                        nested.append(item)
+        if nested:
+            return nested
     ev = _events.flatten(res.result)
     return ev.get("storageInformation")
 

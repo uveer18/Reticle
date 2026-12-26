@@ -475,6 +475,68 @@ class CaptureSessionIntegrationTests(unittest.TestCase):
         self.assertEqual(cam.shots_taken, 1)
         self.assertEqual(summary2.raw_validation["status"], "OPERATOR_CONFIRMED")
 
+    def test_a7ii_nested_no_media_payload_suspends_session_without_triggering_shutter(self) -> None:
+        """Recorded A7 II No Media payload must suspend capture and notify user with 0 shutter calls."""
+        from phase0.reticle0.rpc import RpcResult
+        from phase1.engine.camera import SonyCameraLink
+
+        def _rpc(method: str, payload: dict) -> RpcResult:
+            return RpcResult(
+                method=method,
+                endpoint="http://127.0.0.1:10000/sony/camera",
+                http_status=200,
+                latency_ms=5.0,
+                payload=payload,
+            )
+
+        no_media_event = [
+            {"type": "availableApiList", "names": ["actTakePicture", "awaitTakePicture", "getEvent"]},
+            {"type": "cameraStatus", "cameraStatus": "IDLE"},
+            [
+                {
+                    "type": "storageInformation",
+                    "storageID": "No Media",
+                    "recordTarget": True,
+                    "numberOfRecordableImages": -1,
+                    "recordableTime": -1,
+                    "storageDescription": "Storage Media",
+                }
+            ],
+        ]
+        calls: list[str] = []
+        responses = [
+            _rpc("getApplicationInfo", {"result": ["Smart Remote Control SR/4.30 __SAK__", "2.1.4"]}),
+            _rpc("getVersions", {"result": [["1.0"]]}),
+            _rpc("getMethodTypes", {"results": [["actTakePicture", [], ["string*"], "1.0"]]}),
+            _rpc("getAvailableApiList", {"result": [["actTakePicture", "getEvent"]]}),
+            _rpc("getEvent", {"result": no_media_event}),
+        ]
+
+        class _StubRpc:
+            is_simulated = True
+
+            def call(self, method, params=None, *, version="1.0", timeout=10.0):
+                calls.append(method)
+                return responses.pop(0)
+
+        link = SonyCameraLink("http://127.0.0.1:10000/sony/camera", client_factory=lambda _ep: _StubRpc())
+        seen: list[InterventionRequest] = []
+
+        session = CaptureSession(
+            link,
+            target_frames=1,
+            mode=SchedulerMode.IMMEDIATE,
+            raw_confirmed_on_camera=True,
+            intervention_handler=lambda req: (seen.append(req) or UserDecision.TERMINATE),
+        )
+        summary = session.run()
+
+        self.assertEqual(summary.final_state, SessionState.TERMINATED)
+        self.assertNotIn("actTakePicture", calls)
+        self.assertEqual(len(seen), 1)
+        self.assertTrue(seen[0].critical)
+        self.assertIn("No Media", seen[0].reason)
+
 
 if __name__ == "__main__":
     unittest.main()

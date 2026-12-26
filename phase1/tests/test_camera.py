@@ -124,6 +124,65 @@ class CameraClassificationTests(unittest.TestCase):
             self.assertIsNotNone(snap.critical_intervention_reason, f"storage_obj={storage_obj}")
             self.assertFalse(snap.is_ready_for_capture, f"storage_obj={storage_obj}")
 
+    def test_a7ii_nested_storage_information_array_no_media_overrides_readiness(self) -> None:
+        """Recorded A7 II payload (11-remove-sd-card): result[10] is a nested array containing storageInformation."""
+        # Verbatim recorded Sony A7 II getEvent structure (null slots omitted except index alignment)
+        no_media_event = [
+            {"type": "availableApiList", "names": ["actTakePicture", "awaitTakePicture", "getEvent"]},
+            {"type": "cameraStatus", "cameraStatus": "IDLE"},
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            [
+                {
+                    "type": "storageInformation",
+                    "storageID": "No Media",
+                    "recordTarget": True,
+                    "numberOfRecordableImages": -1,
+                    "recordableTime": -1,
+                    "storageDescription": "Storage Media",
+                }
+            ],
+        ]
+        healthy_card_event = list(no_media_event)
+        healthy_card_event[10] = [
+            {
+                "type": "storageInformation",
+                "storageID": "Memory Card 1",
+                "recordTarget": True,
+                "numberOfRecordableImages": 1247,
+                "recordableTime": -1,
+                "storageDescription": "Storage Media",
+            }
+        ]
+        responses = [
+            _rpc("getEvent", payload={"result": no_media_event}),
+            _rpc("getEvent", payload={"result": healthy_card_event}),
+        ]
+
+        class _StubRpc:
+            is_simulated = True
+
+            def call(self, method, params=None, *, version="1.0", timeout=10.0):
+                return responses.pop(0)
+
+        link = SonyCameraLink("http://127.0.0.1:10000/sony/camera", client_factory=lambda _ep: _StubRpc())
+
+        snap_no_media = link.read_snapshot()
+        self.assertEqual(snap_no_media.storage_status, "No Media")
+        self.assertIsNotNone(snap_no_media.critical_intervention_reason)
+        self.assertFalse(snap_no_media.is_ready_for_capture)
+
+        snap_ok = link.read_snapshot()
+        self.assertEqual(snap_ok.storage_status, "Normal")
+        self.assertIsNone(snap_ok.critical_intervention_reason)
+        self.assertTrue(snap_ok.is_ready_for_capture)
+
     def test_identity_matching(self) -> None:
         # With matching stable UDN, IP change after rediscovery is accepted
         a = CameraIdentity(

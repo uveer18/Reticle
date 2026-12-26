@@ -1,0 +1,308 @@
+"""Integration tests across all five state machines via CaptureSession."""
+
+from __future__ import annotations
+
+import unittest
+
+from tests.support import FakeClock, SimulatedCameraLink, busy_snapshot, disconnected_snapshot
+
+from engine.camera import ShutterCallOutcome, ShutterResponse
+from engine.policy import Policy
+from engine.recovery import UserDecision
+from engine.scheduler import SchedulerMode
+from engine.session import CaptureSession, InterventionRequest
+from engine.state import EngineState, FrameState, MemoryTrace, RecoveryState, SchedulerState, SessionState
+
+
+class CaptureSessionIntegrationTests(unittest.TestCase):
+    def test_normal_interval_session_completes_cleanly(self) -> None:
+        clock = FakeClock(0.0)
+        cam = SimulatedCameraLink(clock, act_duration_s=0.1, snapshot_duration_s=0.01)
+        trace = MemoryTrace()
+        finalized: list[tuple[str, FrameState]] = []
+
+        session = CaptureSession(
+            cam,
+            target_frames=5,
+            mode=SchedulerMode.INTERVAL,
+            interval_s=10.0,
+            clock=clock,
+            trace=trace,
+            on_frame_finalized=lambda f: finalized.append((f.frame_id, f.state)),
+        )
+        summary = session.run()
+
+        self.assertEqual(summary.final_state, SessionState.COMPLETED)
+        self.assertEqual(summary.acknowledged, 5)
+        self.assertEqual(summary.failed, 0)
+        self.assertEqual(summary.ambiguous, 0)
+        self.assertEqual(summary.finalized, 5)
+        self.assertEqual(summary.missed_slots, 0)
+        self.assertEqual(summary.total_retries, 0)
+        self.assertEqual(len(finalized), 5)
+        self.assertEqual([fid for fid, _ in finalized], ["F0001", "F0002", "F0003", "F0004", "F0005"])
+        self.assertEqual(session.scheduler.state, SchedulerState.INACTIVE)
+        self.assertEqual(session.engine.state, EngineState.IDLE)
+
+    def test_retryable_rejection_recovers_via_unknown_and_retains_frame_id(self) -> None:
+        clock = FakeClock(0.0)
+        cam = SimulatedCameraLink(clock)
+        # First two attempts of F0001 return retryable 51, third succeeds!
+        cam.take_script.append(ShutterResponse(outcome=ShutterCallOutcome.DEFINITIVE_RETRYABLE, error_code=51))
+        cam.take_script.append(ShutterResponse(outcome=ShutterCallOutcome.DEFINITIVE_RETRYABLE, error_code=40401))
+        trace = MemoryTrace()
+        finalized = []
+
+        session = CaptureSession(
+            cam,
+            target_frames=2,
+            mode=SchedulerMode.INTERVAL,
+            interval_s=10.0,
+            clock=clock,
+            trace=trace,
+            on_frame_finalized=lambda f: finalized.append(f),
+        )
+        summary = session.run()
+
+        self.assertEqual(summary.final_state, SessionState.COMPLETED)
+        self.assertEqual(summary.acknowledged, 2)
+        self.assertEqual(summary.total_retries, 2)
+        self.assertEqual(finalized[0].frame_id, "F0001")
+        self.assertEqual(finalized[0].shutter_attempts, 3)
+        self.assertEqual(finalized[1].frame_id, "F0002")
+        self.assertEqual(finalized[1].shutter_attempts, 1)
+        self.assertGreaterEqual(summary.rebased_count, 1)
+
+    def test_retry_exhaustion_finalizes_failed_and_counts_toward_n(self) -> None:
+        clock = FakeClock(0.0)
+        cam = SimulatedCameraLink(clock)
+        # 3 definitive rejections exhaust F0001's shutter budget; F0002 succeeds.
+        for _ in range(3):
+            cam.take_script.append(ShutterResponse(outcome=ShutterCallOutcome.DEFINITIVE_RETRYABLE, error_code=51))
+
+        finalized = []
+        session = CaptureSession(
+            cam,
+            target_frames=2,
+            mode=SchedulerMode.INTERVAL,
+            interval_s=5.0,
+            clock=clock,
+            on_frame_finalized=lambda f: finalized.append(f),
+        )
+        summary = session.run()
+
+        self.assertEqual(summary.final_state, SessionState.COMPLETED)
+        self.assertEqual(summary.failed, 1)
+        self.assertEqual(summary.acknowledged, 1)
+        self.assertEqual(summary.finalized, 2)
+        self.assertEqual(finalized[0].frame_id, "F0001")
+        self.assertEqual(finalized[0].state, FrameState.FAILED)
+        self.assertEqual(finalized[0].shutter_attempts, 3)
+
+    def test_ambiguous_capture_never_retriggered_and_counts_toward_n(self) -> None:
+        clock = FakeClock(0.0)
+        cam = SimulatedCameraLink(clock)
+        cam.take_script.append(
+            ShutterResponse(outcome=ShutterCallOutcome.AMBIGUOUS, transport_error="timeout", timed_out=True)
+        )
+        finalized = []
+        session = CaptureSession(
+            cam,
+            target_frames=2,
+            mode=SchedulerMode.INTERVAL,
+            interval_s=5.0,
+            clock=clock,
+            on_frame_finalized=lambda f: finalized.append(f),
+        )
+        summary = session.run()
+
+        self.assertEqual(summary.final_state, SessionState.COMPLETED)
+        self.assertEqual(summary.ambiguous, 1)
+        self.assertEqual(summary.acknowledged, 1)
+        self.assertEqual(finalized[0].frame_id, "F0001")
+        self.assertEqual(finalized[0].state, FrameState.AMBIGUOUS)
+        self.assertEqual(finalized[0].shutter_attempts, 1)  # NEVER retriggered!
+        self.assertEqual(finalized[1].frame_id, "F0002")
+        self.assertEqual(finalized[1].state, FrameState.ACKNOWLEDGED)
+
+    def test_post_ack_readiness_failure_preserves_ack_and_recovers_for_next_frame(self) -> None:
+        clock = FakeClock(0.0)
+        cam = SimulatedCameraLink(clock)
+        # Init snapshot succeeds (default), then after F0001 ACK, WAITING_READY gets disconnect!
+        cam.take_script.append(
+            ShutterResponse(outcome=ShutterCallOutcome.ACKNOWLEDGED, postview_urls=("http://cam/1.jpg",))
+        )
+        # Snapshot 1 = init (ready), Snapshot 2 = WAITING_READY (disconnect), Snapshot 3+ = recovery/normal (ready)
+        cam.snapshot_script.append(
+            cam.read_snapshot()  # Note: advances clock 0.01; let's instead just use ready_snapshot
+        )
+        # Reset cleanly with explicit script
+        clock = FakeClock(0.0)
+        cam = SimulatedCameraLink(clock)
+        from tests.support import ready_snapshot
+
+        cam.snapshot_script.append(ready_snapshot())       # init
+        cam.snapshot_script.append(disconnected_snapshot())  # WAITING_READY after F0001 ACK
+        cam.snapshot_script.append(ready_snapshot())       # recovery verifies readiness
+
+        finalized = []
+        session = CaptureSession(
+            cam,
+            target_frames=2,
+            mode=SchedulerMode.INTERVAL,
+            interval_s=5.0,
+            clock=clock,
+            on_frame_finalized=lambda f: finalized.append(f),
+        )
+        summary = session.run()
+
+        self.assertEqual(summary.final_state, SessionState.COMPLETED)
+        self.assertEqual(summary.acknowledged, 2)
+        self.assertEqual(summary.post_ack_readiness_faults, 1)
+        self.assertEqual(summary.successful_recoveries, 1)
+        self.assertEqual(finalized[0].state, FrameState.ACKNOWLEDGED)
+
+    def test_recovery_exhaustion_suspends_and_resumes_after_user_authorization_without_resetting_budgets(self) -> None:
+        clock = FakeClock(0.0)
+        cam = SimulatedCameraLink(clock)
+        # F0001 attempt 1 returns retryable 51, AND camera disconnects so auto-recovery exhausts!
+        def _reject_and_drop() -> ShutterResponse:
+            cam.disconnected = True
+            cam.discovered_candidates = []
+            return ShutterResponse(outcome=ShutterCallOutcome.DEFINITIVE_RETRYABLE, error_code=51)
+
+        cam.take_script.append(_reject_and_drop)
+
+        interventions: list[InterventionRequest] = []
+
+        def _user_handler(req: InterventionRequest) -> UserDecision:
+            interventions.append(req)
+            # User fixes Wi-Fi and authorizes reconnect
+            cam.disconnected = False
+            return UserDecision.RECONNECT
+
+        finalized = []
+        session = CaptureSession(
+            cam,
+            target_frames=2,
+            mode=SchedulerMode.INTERVAL,
+            interval_s=10.0,
+            clock=clock,
+            intervention_handler=_user_handler,
+            on_frame_finalized=lambda f: finalized.append(f),
+        )
+        summary = session.run()
+
+        self.assertEqual(summary.final_state, SessionState.COMPLETED)
+        self.assertEqual(len(interventions), 1)
+        self.assertEqual(interventions[0].active_frame_id, "F0001")
+        self.assertEqual(summary.acknowledged, 2)
+        # Frame budget was NOT reset across suspension/recovery: attempt 1 + attempt 2 = 2
+        self.assertEqual(finalized[0].frame_id, "F0001")
+        self.assertEqual(finalized[0].shutter_attempts, 2)
+        self.assertEqual(finalized[0].retries, 1)
+
+    def test_user_termination_while_suspended_notifies_and_resolves_in_flight(self) -> None:
+        clock = FakeClock(0.0)
+        cam = SimulatedCameraLink(clock)
+
+        def _reject_and_drop() -> ShutterResponse:
+            cam.disconnected = True
+            cam.discovered_candidates = []
+            return ShutterResponse(outcome=ShutterCallOutcome.DEFINITIVE_RETRYABLE, error_code=51)
+
+        cam.take_script.append(_reject_and_drop)
+
+        notified: list = []
+        session = CaptureSession(
+            cam,
+            target_frames=3,
+            mode=SchedulerMode.INTERVAL,
+            interval_s=5.0,
+            clock=clock,
+            intervention_handler=lambda _req: UserDecision.TERMINATE,
+            on_abnormal_termination=lambda s: notified.append(s),
+        )
+        summary = session.run()
+
+        self.assertEqual(summary.final_state, SessionState.TERMINATED)
+        self.assertEqual(summary.failed, 1)
+        self.assertEqual(summary.acknowledged, 0)
+        self.assertEqual(len(notified), 1)
+        self.assertEqual(session.scheduler.state, SchedulerState.INACTIVE)
+        self.assertEqual(session.recovery.state, RecoveryState.TERMINATED)
+
+    def test_critical_storage_failure_suspends_immediately(self) -> None:
+        clock = FakeClock(0.0)
+        cam = SimulatedCameraLink(clock)
+        cam.storage_status = "No Media"
+
+        seen: list[InterventionRequest] = []
+
+        def _handler(req: InterventionRequest) -> UserDecision:
+            seen.append(req)
+            if len(seen) == 1:
+                cam.storage_status = "Normal"
+                return UserDecision.RECONNECT
+            return UserDecision.TERMINATE
+
+        session = CaptureSession(
+            cam,
+            target_frames=2,
+            mode=SchedulerMode.INTERVAL,
+            interval_s=5.0,
+            clock=clock,
+            intervention_handler=_handler,
+        )
+        summary = session.run()
+
+        self.assertEqual(summary.final_state, SessionState.COMPLETED)
+        self.assertEqual(len(seen), 1)
+        self.assertTrue(seen[0].critical)
+        self.assertEqual(summary.acknowledged, 2)
+
+    def test_mid_session_cancellation_prevents_further_captures(self) -> None:
+        clock = FakeClock(0.0)
+        cam = SimulatedCameraLink(clock)
+        session: CaptureSession | None = None
+
+        def _after_two(frame) -> None:
+            if frame.sequence == 2 and session is not None:
+                session.cancel("operator stop")
+
+        session = CaptureSession(
+            cam,
+            target_frames=10,
+            mode=SchedulerMode.INTERVAL,
+            interval_s=5.0,
+            clock=clock,
+            on_frame_finalized=_after_two,
+        )
+        summary = session.run()
+
+        self.assertEqual(summary.final_state, SessionState.TERMINATED)
+        self.assertEqual(summary.acknowledged, 2)
+        self.assertEqual(cam.shots_taken, 2)
+        self.assertEqual(session.scheduler.state, SchedulerState.INACTIVE)
+
+    def test_interval_overrun_produces_no_burst_and_completes_n_frames(self) -> None:
+        clock = FakeClock(0.0)
+        # Each shot takes 12s while interval is 5s -> overruns every slot, no burst!
+        cam = SimulatedCameraLink(clock, act_duration_s=12.0, snapshot_duration_s=0.01)
+        session = CaptureSession(
+            cam,
+            target_frames=4,
+            mode=SchedulerMode.INTERVAL,
+            interval_s=5.0,
+            clock=clock,
+        )
+        summary = session.run()
+
+        self.assertEqual(summary.final_state, SessionState.COMPLETED)
+        self.assertEqual(summary.acknowledged, 4)
+        self.assertGreater(summary.missed_slots, 0)
+        self.assertGreater(summary.late_dispatches, 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

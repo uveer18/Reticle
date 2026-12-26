@@ -125,11 +125,61 @@ class CameraClassificationTests(unittest.TestCase):
             self.assertFalse(snap.is_ready_for_capture, f"storage_obj={storage_obj}")
 
     def test_identity_matching(self) -> None:
-        a = CameraIdentity(endpoint="http://192.168.122.1:8080/sony/camera", application_name="Smart Remote Control", model_name="ILCE-7M2")
-        same_new_ip = CameraIdentity(endpoint="http://192.168.122.2:8080/sony/camera", application_name="Smart Remote Control", model_name="ILCE-7M2")
-        different = CameraIdentity(endpoint="http://192.168.122.1:8080/sony/camera", application_name="Smart Remote Control", model_name="ILCE-6000")
+        # With matching stable UDN, IP change after rediscovery is accepted
+        a = CameraIdentity(
+            endpoint="http://192.168.122.1:8080/sony/camera",
+            application_name="Smart Remote Control",
+            model_name="ILCE-7M2",
+            udn="uuid:00000000-0000-1000-8000-a408ea000001",
+        )
+        same_new_ip = CameraIdentity(
+            endpoint="http://192.168.122.2:8080/sony/camera",
+            application_name="Smart Remote Control",
+            model_name="ILCE-7M2",
+            udn="uuid:00000000-0000-1000-8000-a408ea000001",
+        )
+        # Different physical camera of the SAME model must be rejected!
+        other_same_model = CameraIdentity(
+            endpoint="http://192.168.122.2:8080/sony/camera",
+            application_name="Smart Remote Control",
+            model_name="ILCE-7M2",
+            udn="uuid:00000000-0000-1000-8000-a408ea999999",
+        )
+        # Without stable device IDs, another endpoint with the same model must NOT be silently accepted
+        weak_a = CameraIdentity(
+            endpoint="http://192.168.122.1:8080/sony/camera",
+            application_name="Smart Remote Control",
+            model_name="ILCE-7M2",
+        )
+        weak_other_ip = CameraIdentity(
+            endpoint="http://192.168.122.2:8080/sony/camera",
+            application_name="Smart Remote Control",
+            model_name="ILCE-7M2",
+        )
+        # Downgrade from known UDN to missing UDN must be rejected
         self.assertTrue(a.matches(same_new_ip))
-        self.assertFalse(a.matches(different))
+        self.assertFalse(a.matches(other_same_model))
+        self.assertFalse(a.matches(weak_other_ip))
+        self.assertFalse(weak_a.matches(weak_other_ip))
+        self.assertTrue(weak_a.matches(weak_a))
+
+    def test_descriptor_udn_and_serial_extracted_for_identity(self) -> None:
+        """Audit finding 5: UPnP UDN and serialNumber are extracted for stable identity."""
+        from phase1.engine.camera import parse_descriptor_device_ids
+
+        xml = (
+            '<?xml version="1.0"?>'
+            '<root xmlns="urn:schemas-upnp-org:device-1-0">'
+            "  <device>"
+            "    <modelName>ILCE-7M2</modelName>"
+            "    <UDN>uuid:00000000-0000-1000-8000-a408ea112233</UDN>"
+            "    <serialNumber>SN-998877</serialNumber>"
+            "  </device>"
+            "</root>"
+        )
+        udn, serial = parse_descriptor_device_ids(xml)
+        self.assertEqual(udn, "uuid:00000000-0000-1000-8000-a408ea112233")
+        self.assertEqual(serial, "SN-998877")
 
     def test_sony_camera_link_with_scripted_rpc(self) -> None:
         responses = [

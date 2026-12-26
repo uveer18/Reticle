@@ -44,10 +44,16 @@ class RecoveryManagerTests(unittest.TestCase):
         cam = SimulatedCameraLink(clock, endpoint=old_ep, model_name="ILCE-7M2")
         cam.unreachable_endpoints.add(old_ep)
         cam.endpoint_identities[wrong_ep] = CameraIdentity(
-            endpoint=wrong_ep, application_name="Smart Remote Control", model_name="ILCE-6000"
+            endpoint=wrong_ep,
+            application_name="Smart Remote Control",
+            model_name="ILCE-6000",
+            udn="uuid:00000000-0000-1000-8000-600000000000",
         )
         cam.endpoint_identities[new_ep] = CameraIdentity(
-            endpoint=new_ep, application_name="Smart Remote Control", model_name="ILCE-7M2"
+            endpoint=new_ep,
+            application_name="Smart Remote Control",
+            model_name="ILCE-7M2",
+            udn="uuid:00000000-0000-1000-8000-720000000001",
         )
         cam.discovered_candidates = [
             EndpointCandidate(endpoint=wrong_ep, model_name="ILCE-6000"),
@@ -56,13 +62,77 @@ class RecoveryManagerTests(unittest.TestCase):
 
         engine = CaptureEngine(cam, clock=clock)
         mgr = RecoveryManager(cam, engine, clock=clock)
-        expected = CameraIdentity(endpoint=old_ep, application_name="Smart Remote Control", model_name="ILCE-7M2")
+        expected = CameraIdentity(
+            endpoint=old_ep,
+            application_name="Smart Remote Control",
+            model_name="ILCE-7M2",
+            udn="uuid:00000000-0000-1000-8000-720000000001",
+        )
 
         res = mgr.recover("ip changed", expected_identity=expected, cached_endpoint=old_ep)
         self.assertEqual(res.outcome, RecoveryOutcome.RECOVERED)
         self.assertEqual(res.endpoint, new_ep)
         self.assertEqual(cam.endpoint, new_ep)
         self.assertEqual(engine.state, EngineState.IDLE)
+
+    def test_rediscovery_rejects_different_camera_of_same_model_without_matching_udn(self) -> None:
+        """Audit finding 5: recovery must reject another ILCE-7M2 whose UDN differs (or lacks UDN on a new IP)."""
+        clock = FakeClock(0.0)
+        old_ep = "http://192.168.122.1:8080/sony/camera"
+        impostor_ep = "http://192.168.122.8:8080/sony/camera"
+        real_new_ep = "http://192.168.122.2:8080/sony/camera"
+
+        cam = SimulatedCameraLink(clock, endpoint=old_ep, model_name="ILCE-7M2")
+        cam.unreachable_endpoints.add(old_ep)
+        cam.endpoint_identities[impostor_ep] = CameraIdentity(
+            endpoint=impostor_ep,
+            application_name="Smart Remote Control",
+            model_name="ILCE-7M2",
+            udn="uuid:00000000-0000-1000-8000-bbbbbbbbbbbb",
+        )
+        cam.endpoint_identities[real_new_ep] = CameraIdentity(
+            endpoint=real_new_ep,
+            application_name="Smart Remote Control",
+            model_name="ILCE-7M2",
+            udn="uuid:00000000-0000-1000-8000-aaaaaaaaaaaa",
+        )
+        cam.discovered_candidates = [
+            EndpointCandidate(endpoint=impostor_ep, model_name="ILCE-7M2"),
+            EndpointCandidate(endpoint=real_new_ep, model_name="ILCE-7M2"),
+        ]
+
+        expected = CameraIdentity(
+            endpoint=old_ep,
+            application_name="Smart Remote Control",
+            model_name="ILCE-7M2",
+            udn="uuid:00000000-0000-1000-8000-aaaaaaaaaaaa",
+        )
+        engine = CaptureEngine(cam, clock=clock)
+        mgr = RecoveryManager(cam, engine, clock=clock)
+
+        res = mgr.recover("ip changed", expected_identity=expected, cached_endpoint=old_ep)
+        self.assertEqual(res.outcome, RecoveryOutcome.RECOVERED)
+        self.assertEqual(res.endpoint, real_new_ep)
+
+        # Now test when ONLY an impostor same-model camera exists -> must NOT recover!
+        cam2 = SimulatedCameraLink(clock, endpoint=old_ep, model_name="ILCE-7M2")
+        cam2.unreachable_endpoints.add(old_ep)
+        cam2.endpoint_identities[impostor_ep] = CameraIdentity(
+            endpoint=impostor_ep,
+            application_name="Smart Remote Control",
+            model_name="ILCE-7M2",
+        )
+        cam2.discovered_candidates = [EndpointCandidate(endpoint=impostor_ep, model_name="ILCE-7M2")]
+        weak_expected = CameraIdentity(
+            endpoint=old_ep,
+            application_name="Smart Remote Control",
+            model_name="ILCE-7M2",
+        )
+        engine2 = CaptureEngine(cam2, clock=clock)
+        mgr2 = RecoveryManager(cam2, engine2, clock=clock)
+        res2 = mgr2.recover("ip changed without udn", expected_identity=weak_expected, cached_endpoint=old_ep)
+        self.assertEqual(res2.outcome, RecoveryOutcome.AWAITING_USER)
+        self.assertEqual(engine2.state, EngineState.UNKNOWN)
 
     def test_exhausts_after_three_attempts_and_awaits_user(self) -> None:
         clock = FakeClock(0.0)

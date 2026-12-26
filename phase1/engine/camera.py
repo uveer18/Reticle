@@ -11,9 +11,12 @@ from __future__ import annotations
 
 import enum
 import sys
+import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Protocol
+
+import requests
 
 # Ensure the repository root is importable when invoked from inside phase1/.
 _REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -83,6 +86,35 @@ class ShutterCallOutcome(enum.Enum):
     AMBIGUOUS = "AMBIGUOUS"
 
 
+def _xml_local_name(tag: str) -> str:
+    return tag.rsplit("}", 1)[-1]
+
+
+def parse_descriptor_device_ids(xml_text: str) -> tuple[str | None, str | None]:
+    """Extract stable device-specific UPnP identifiers (``UDN``, ``serialNumber``)."""
+    cleaned = xml_text.lstrip("\ufeff \t\r\n")
+    root = ET.fromstring(cleaned)
+    udn: str | None = None
+    serial: str | None = None
+    for elem in root.iter():
+        local = _xml_local_name(elem.tag)
+        if local == "UDN" and elem.text and udn is None:
+            udn = elem.text.strip()
+        elif local == "serialNumber" and elem.text and serial is None:
+            serial = elem.text.strip()
+    return udn, serial
+
+
+def _normalize_uuid(value: str | None) -> str | None:
+    if not value:
+        return None
+    text = value.strip()
+    # SSDP USN format: "uuid:<id>::urn:schemas-sony-com:service:ScalarWebAPI:1"
+    if "::" in text:
+        text = text.split("::", 1)[0].strip()
+    return text.lower() if text else None
+
+
 @dataclass(frozen=True)
 class CameraIdentity:
     """Identity attributes verified at session init and after recovery (req 1.3.10)."""
@@ -93,23 +125,43 @@ class CameraIdentity:
     model_name: str | None = None
     friendly_name: str | None = None
     descriptor_location: str | None = None
+    udn: str | None = None
+    serial_number: str | None = None
+    usn: str | None = None
+
+    @property
+    def stable_device_id(self) -> str | None:
+        """Normalized device-specific identifier (UDN, USN UUID, or serial number)."""
+        return (
+            _normalize_uuid(self.udn)
+            or _normalize_uuid(self.usn)
+            or (self.serial_number.strip().lower() if self.serial_number and self.serial_number.strip() else None)
+        )
 
     def matches(self, other: CameraIdentity) -> bool:
-        """True if ``other`` represents the same camera identity as ``self``.
+        """True only if ``other`` is verified to be the same physical camera.
 
-        Endpoint IP/port may change after rediscovery, so identity matching
-        compares model/friendly/application metadata whenever present on both.
+        * Any disagreeing metadata (application, model, friendly name, serial
+          number) immediately rejects the match.
+        * When stable device-specific identifiers (UDN / USN UUID / serial) are
+          present, they must match (allowing IP/port changes on rediscovery).
+        * Downgrading from a known stable device ID to a missing one is rejected.
+        * When neither side has a stable device-specific ID, another endpoint is
+          NEVER silently accepted merely because its model/application matches:
+          the endpoint itself must match.
         """
-        compared = 0
-        for attr in ("application_name", "model_name", "friendly_name"):
+        for attr in ("application_name", "model_name", "friendly_name", "serial_number"):
             a = getattr(self, attr)
             b = getattr(other, attr)
-            if a is not None and b is not None:
-                compared += 1
-                if a != b:
-                    return False
-        if compared > 0:
-            return True
+            if a is not None and b is not None and a != b:
+                return False
+
+        a_id = self.stable_device_id
+        b_id = other.stable_device_id
+        if a_id is not None or b_id is not None:
+            return a_id is not None and b_id is not None and a_id == b_id
+
+        # No stable device-specific identifier available: require same endpoint.
         return self.endpoint == other.endpoint
 
     def as_dict(self) -> dict[str, Any]:
@@ -120,6 +172,10 @@ class CameraIdentity:
             "model_name": self.model_name,
             "friendly_name": self.friendly_name,
             "descriptor_location": self.descriptor_location,
+            "udn": self.udn,
+            "serial_number": self.serial_number,
+            "usn": self.usn,
+            "stable_device_id": self.stable_device_id,
         }
 
 
@@ -131,6 +187,9 @@ class EndpointCandidate:
     model_name: str | None = None
     friendly_name: str | None = None
     location: str | None = None
+    udn: str | None = None
+    serial_number: str | None = None
+    usn: str | None = None
 
 
 @dataclass(frozen=True)
@@ -341,6 +400,9 @@ class SonyCameraLink:
         self._client_factory = client_factory
         self._discover_fn = discover_fn
         self._descriptor_info = descriptor_info
+        self._known_candidates: dict[str, EndpointCandidate] = {}
+        if descriptor_info is not None:
+            self._known_candidates[descriptor_info.endpoint] = descriptor_info
         self._endpoint = endpoint
         self._camera: SonyCamera | None = None
         if endpoint:
@@ -371,7 +433,10 @@ class SonyCameraLink:
 
     def discover(self, *, timeout: float | None = None) -> list[EndpointCandidate]:
         if self._discover_fn is not None:
-            return list(self._discover_fn())
+            candidates = list(self._discover_fn())
+            for cand in candidates:
+                self._known_candidates[cand.endpoint] = cand
+            return candidates
         ssdp_kwargs: dict[str, Any] = {}
         desc_timeout = _descriptor.DESCRIPTOR_TIMEOUT
         if timeout is not None:
@@ -386,20 +451,27 @@ class SonyCameraLink:
         seen: set[str] = set()
         for item in _ssdp.discover_all_interfaces(**ssdp_kwargs):
             try:
-                desc = _descriptor.fetch_device_description(item.location, timeout=desc_timeout)
+                response = requests.get(item.location, timeout=desc_timeout)
+                response.raise_for_status()
+                xml_text = response.text
+                desc = _descriptor.parse_device_description(xml_text, location=item.location)
+                udn, serial = parse_descriptor_device_ids(xml_text)
             except Exception:  # noqa: BLE001
                 continue
             ep = desc.camera_endpoint
             if ep and ep not in seen:
                 seen.add(ep)
-                candidates.append(
-                    EndpointCandidate(
-                        endpoint=ep,
-                        model_name=desc.model_name,
-                        friendly_name=desc.friendly_name,
-                        location=desc.location,
-                    )
+                cand = EndpointCandidate(
+                    endpoint=ep,
+                    model_name=desc.model_name,
+                    friendly_name=desc.friendly_name,
+                    location=desc.location,
+                    udn=udn,
+                    serial_number=serial,
+                    usn=item.headers.get("usn"),
                 )
+                self._known_candidates[ep] = cand
+                candidates.append(cand)
         return candidates
 
     def verify_identity(self, *, timeout: float | None = None) -> tuple[CameraIdentity | None, str | None]:
@@ -433,14 +505,41 @@ class SonyCameraLink:
         available = camera.rpc.call("getAvailableApiList", timeout=call_timeout)
         if available.ok:
             camera.capabilities.available = camera.available_list(available)
-        info = self._descriptor_info
+
+        info = self._known_candidates.get(self._endpoint) or (
+            self._descriptor_info if self._descriptor_info and self._descriptor_info.endpoint == self._endpoint else None
+        )
+        udn = info.udn if info else None
+        serial = info.serial_number if info else None
+        model_name = info.model_name if info else None
+        friendly_name = info.friendly_name if info else None
+        location = info.location if info else None
+        usn = info.usn if info else None
+
+        # Re-read descriptor XML when location is known to verify live device UDN/serial.
+        if location:
+            try:
+                resp = requests.get(location, timeout=min(_descriptor.DESCRIPTOR_TIMEOUT, call_timeout))
+                resp.raise_for_status()
+                live_desc = _descriptor.parse_device_description(resp.text, location=location)
+                live_udn, live_serial = parse_descriptor_device_ids(resp.text)
+                model_name = live_desc.model_name or model_name
+                friendly_name = live_desc.friendly_name or friendly_name
+                udn = live_udn or udn
+                serial = live_serial or serial
+            except Exception:  # noqa: BLE001
+                pass
+
         identity = CameraIdentity(
             endpoint=self._endpoint,
             application_name=app_name,
             api_version=api_ver,
-            model_name=info.model_name if info else None,
-            friendly_name=info.friendly_name if info else None,
-            descriptor_location=info.location if info else None,
+            model_name=model_name,
+            friendly_name=friendly_name,
+            descriptor_location=location,
+            udn=udn,
+            serial_number=serial,
+            usn=usn,
         )
         return identity, None
 

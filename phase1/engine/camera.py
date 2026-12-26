@@ -259,11 +259,11 @@ class CameraLink(Protocol):
 
     def connect(self, endpoint: str) -> None: ...
 
-    def discover(self) -> list[EndpointCandidate]: ...
+    def discover(self, *, timeout: float | None = None) -> list[EndpointCandidate]: ...
 
-    def verify_identity(self) -> tuple[CameraIdentity | None, str | None]: ...
+    def verify_identity(self, *, timeout: float | None = None) -> tuple[CameraIdentity | None, str | None]: ...
 
-    def ensure_rec_mode(self) -> tuple[bool, str]: ...
+    def ensure_rec_mode(self, *, timeout: float | None = None) -> tuple[bool, str]: ...
 
     def read_snapshot(self, *, timeout: float = 10.0) -> CameraSnapshot: ...
 
@@ -338,14 +338,24 @@ class SonyCameraLink:
         client = self._client_factory(endpoint) if self._client_factory else None
         self._camera = SonyCamera(endpoint, recorder=self._recorder, client=client)
 
-    def discover(self) -> list[EndpointCandidate]:
+    def discover(self, *, timeout: float | None = None) -> list[EndpointCandidate]:
         if self._discover_fn is not None:
             return list(self._discover_fn())
+        ssdp_kwargs: dict[str, Any] = {}
+        desc_timeout = _descriptor.DESCRIPTOR_TIMEOUT
+        if timeout is not None:
+            if timeout <= 0:
+                return []
+            # Keep SSDP M-SEARCH + descriptor fetch bounded within timeout.
+            mx = max(1, min(2, int(timeout // 2)))
+            settle = max(0.1, min(1.0, timeout - mx - 0.5))
+            ssdp_kwargs = {"mx": mx, "attempts": 1 if timeout < 3.0 else 3, "settle_seconds": settle}
+            desc_timeout = max(0.1, min(desc_timeout, timeout))
         candidates: list[EndpointCandidate] = []
         seen: set[str] = set()
-        for item in _ssdp.discover_all_interfaces():
+        for item in _ssdp.discover_all_interfaces(**ssdp_kwargs):
             try:
-                desc = _descriptor.fetch_device_description(item.location)
+                desc = _descriptor.fetch_device_description(item.location, timeout=desc_timeout)
             except Exception:  # noqa: BLE001
                 continue
             ep = desc.camera_endpoint
@@ -361,15 +371,37 @@ class SonyCameraLink:
                 )
         return candidates
 
-    def verify_identity(self) -> tuple[CameraIdentity | None, str | None]:
+    def verify_identity(self, *, timeout: float | None = None) -> tuple[CameraIdentity | None, str | None]:
         camera = self._require_camera()
-        app = camera.get_application_info()
+        call_timeout = timeout if timeout is not None else 10.0
+        if call_timeout <= 0:
+            return None, "identity verification deadline exceeded"
+        app = camera.rpc.call("getApplicationInfo", timeout=call_timeout)
         if not app.ok:
             return None, f"getApplicationInfo failed: {app.error_message}"
         values = app.result if isinstance(app.result, list) else []
         app_name = str(values[0]) if len(values) > 0 else None
         api_ver = str(values[1]) if len(values) > 1 else None
-        camera.load_capabilities()
+        # Load capabilities bounded by timeout
+        versions = camera.rpc.call("getVersions", timeout=call_timeout)
+        if versions.ok:
+            value = camera.flat_list(versions)
+            if isinstance(value, list):
+                camera.capabilities.versions = [str(item) for item in value]
+        methods = camera.rpc.call("getMethodTypes", [""], timeout=call_timeout)
+        rows = methods.results
+        if isinstance(rows, list):
+            supported: dict[str, list[str]] = {}
+            for row in rows:
+                if not isinstance(row, list) or not row:
+                    continue
+                name = str(row[0])
+                row_version = str(row[3]) if len(row) > 3 else "1.0"
+                supported.setdefault(name, []).append(row_version)
+            camera.capabilities.supported = supported
+        available = camera.rpc.call("getAvailableApiList", timeout=call_timeout)
+        if available.ok:
+            camera.capabilities.available = camera.available_list(available)
         info = self._descriptor_info
         identity = CameraIdentity(
             endpoint=self._endpoint,
@@ -381,9 +413,12 @@ class SonyCameraLink:
         )
         return identity, None
 
-    def ensure_rec_mode(self) -> tuple[bool, str]:
+    def ensure_rec_mode(self, *, timeout: float | None = None) -> tuple[bool, str]:
         camera = self._require_camera()
-        snap = self.read_snapshot()
+        call_timeout = timeout if timeout is not None else 10.0
+        if call_timeout <= 0:
+            return False, "rec-mode deadline exceeded"
+        snap = self.read_snapshot(timeout=call_timeout)
         if not snap.ok:
             return False, f"snapshot failed before rec-mode check: {snap.error_message or snap.transport_error}"
         if snap.camera_status == "IDLE":
@@ -392,7 +427,7 @@ class SonyCameraLink:
             return False, f"unexpected camera status {snap.camera_status!r} before rec-mode"
         if "startRecMode" not in snap.available_apis and not camera.capabilities.is_available("startRecMode"):
             return False, "camera is NotReady and startRecMode is not available"
-        res = camera.start_rec_mode()
+        res = camera.rpc.call("startRecMode", timeout=call_timeout)
         if not res.ok:
             return False, f"startRecMode failed: {res.error_message}"
         return True, "startRecMode issued"

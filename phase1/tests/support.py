@@ -175,14 +175,14 @@ class SimulatedCameraLink:
         self._endpoint = endpoint
         self.calls.append({"op": "connect", "endpoint": endpoint, "t": self.clock.now()})
 
-    def discover(self) -> list[EndpointCandidate]:
-        self.calls.append({"op": "discover", "t": self.clock.now()})
+    def discover(self, *, timeout: float | None = None) -> list[EndpointCandidate]:
+        self.calls.append({"op": "discover", "timeout": timeout, "t": self.clock.now()})
         if self.discover_script:
             return list(self.discover_script.popleft())
         return list(self.discovered_candidates)
 
-    def verify_identity(self) -> tuple[CameraIdentity | None, str | None]:
-        self.calls.append({"op": "verify_identity", "endpoint": self._endpoint, "t": self.clock.now()})
+    def verify_identity(self, *, timeout: float | None = None) -> tuple[CameraIdentity | None, str | None]:
+        self.calls.append({"op": "verify_identity", "endpoint": self._endpoint, "timeout": timeout, "t": self.clock.now()})
         if self.identity_script:
             return self.identity_script.popleft()
         if self.disconnected or self._endpoint in self.unreachable_endpoints:
@@ -200,8 +200,8 @@ class SimulatedCameraLink:
             None,
         )
 
-    def ensure_rec_mode(self) -> tuple[bool, str]:
-        self.calls.append({"op": "ensure_rec_mode", "t": self.clock.now()})
+    def ensure_rec_mode(self, *, timeout: float | None = None) -> tuple[bool, str]:
+        self.calls.append({"op": "ensure_rec_mode", "timeout": timeout, "t": self.clock.now()})
         if self.disconnected or self._endpoint in self.unreachable_endpoints:
             return False, "camera unreachable"
         return True, "camera already IDLE"

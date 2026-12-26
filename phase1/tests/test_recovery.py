@@ -156,6 +156,89 @@ class RecoveryManagerTests(unittest.TestCase):
         self.assertEqual(mgr.state, RecoveryState.TERMINATED)
         self.assertEqual(res.attempts, 1)
 
+    def test_recovery_strict_60s_deadline_across_blocking_network_calls(self) -> None:
+        """Audit finding 2: blocking network probes in recovery must be bounded to 60s and stop before rediscovery if expired."""
+        clock = FakeClock(0.0)
+        cam = SimulatedCameraLink(clock)
+        cam.discovered_candidates = [
+            EndpointCandidate(endpoint="http://192.168.122.2:8080/sony/camera", model_name="ILCE-7M2")
+        ]
+        discover_called = 0
+        observed_timeouts: list[float] = []
+
+        def _slow_verify_identity(*, timeout: float = 10.0):
+            observed_timeouts.append(timeout)
+            clock.advance(min(timeout, 40.0))
+            return None, "timeout"
+
+        def _slow_discover(*, timeout: float = 10.0):
+            nonlocal discover_called
+            discover_called += 1
+            observed_timeouts.append(timeout)
+            clock.advance(min(timeout, 25.0))
+            return list(cam.discovered_candidates)
+
+        cam.verify_identity = _slow_verify_identity  # type: ignore[method-assign]
+        cam.discover = _slow_discover  # type: ignore[method-assign]
+
+        engine = CaptureEngine(cam, clock=clock)
+        mgr = RecoveryManager(cam, engine, clock=clock)
+        res = mgr.recover("stalled link", expected_identity=None, cached_endpoint=cam.endpoint)
+
+        self.assertEqual(res.outcome, RecoveryOutcome.AWAITING_USER)
+        self.assertEqual(mgr.state, RecoveryState.AWAITING_USER)
+        self.assertLessEqual(res.elapsed_s, 60.0 + 1e-6)
+        self.assertTrue(all(t <= 10.0 for t in observed_timeouts))
+        # Final call near the 60s boundary must be capped below status_timeout_s (10s)
+        self.assertLess(observed_timeouts[-1], 10.0)
+        # 60s window elapsed during attempt 2, so attempt 3 must not run
+        self.assertEqual(res.attempts, 2)
+
+    def test_recovery_skips_rediscovery_when_cached_probe_exhausts_60s_window(self) -> None:
+        """Audit finding 2: if cached-endpoint probe consumes the 60s window, rediscovery must not start."""
+        clock = FakeClock(0.0)
+        cam = SimulatedCameraLink(clock)
+        discover_called = 0
+
+        def _huge_verify(*, timeout: float = 10.0):
+            clock.advance(60.0)
+            return None, "timeout"
+
+        def _count_discover(*, timeout: float = 10.0):
+            nonlocal discover_called
+            discover_called += 1
+            return []
+
+        cam.verify_identity = _huge_verify  # type: ignore[method-assign]
+        cam.discover = _count_discover  # type: ignore[method-assign]
+
+        engine = CaptureEngine(cam, clock=clock)
+        mgr = RecoveryManager(cam, engine, clock=clock)
+        res = mgr.recover("cached stall", expected_identity=None, cached_endpoint=cam.endpoint)
+
+        self.assertEqual(res.outcome, RecoveryOutcome.AWAITING_USER)
+        self.assertEqual(discover_called, 0)
+        self.assertEqual(res.attempts, 1)
+
+    def test_recovery_rejects_late_success_past_60s_deadline(self) -> None:
+        """Audit finding 2: if a blocking call overshoots 60s, recovery must NOT succeed late."""
+        clock = FakeClock(0.0)
+        cam = SimulatedCameraLink(clock)
+
+        orig_verify = cam.verify_identity
+
+        def _late_verify(*, timeout: float = 10.0):
+            clock.advance(61.0)
+            return orig_verify()
+
+        cam.verify_identity = _late_verify  # type: ignore[method-assign]
+        engine = CaptureEngine(cam, clock=clock)
+        mgr = RecoveryManager(cam, engine, clock=clock)
+        res = mgr.recover("very slow reconnect", expected_identity=None, cached_endpoint=cam.endpoint)
+
+        self.assertEqual(res.outcome, RecoveryOutcome.AWAITING_USER)
+        self.assertEqual(engine.state, EngineState.UNKNOWN)
+
 
 if __name__ == "__main__":
     unittest.main()

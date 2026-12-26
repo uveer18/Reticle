@@ -222,7 +222,24 @@ class RecoveryManager:
             ok, ident, ep, err, critical_reason = self._probe_once(
                 expected_identity=expected_identity,
                 cached_endpoint=cached_endpoint,
+                deadline=deadline,
+                cancel_event=cancel_event,
             )
+            if cancel_event is not None and cancel_event.is_set():
+                if self._engine.state is EngineState.IDLE:
+                    self._engine.mark_unknown("cancelled during recovery")
+                self._sm.transition(RecoveryState.TERMINATED, "fatal / cancel during recovery")
+                return RecoveryResult(
+                    outcome=RecoveryOutcome.TERMINATED,
+                    attempts=attempts,
+                    elapsed_s=self._clock.now() - started,
+                    reason="cancelled during recovery",
+                )
+            if self._clock.now() > deadline:
+                if self._engine.state is EngineState.IDLE:
+                    self._engine.mark_unknown("recovery 60s window exceeded during probe")
+                last_error = f"recovery {self._policy.recovery_window_s:.0f}s window elapsed"
+                break
             if ok and ident is not None:
                 self._successful_recoveries += 1
                 self._sm.transition(
@@ -279,30 +296,50 @@ class RecoveryManager:
         *,
         expected_identity: CameraIdentity | None,
         cached_endpoint: str | None,
+        deadline: float,
+        cancel_event: threading.Event | None,
     ) -> tuple[bool, CameraIdentity | None, str | None, str, str | None]:
         """Try cached endpoint first, then rediscover up to N candidates (req 1.3.7, 1.3.10)."""
         tried: set[str] = set()
         last_error = "no reachable endpoint"
 
         # 1. Prioritize previously known endpoint
-        if cached_endpoint:
+        if cached_endpoint and self._clock.now() < deadline:
+            if cancel_event is not None and cancel_event.is_set():
+                return False, None, None, "cancelled", None
             tried.add(cached_endpoint)
-            ok, ident, err, critical = self._verify_endpoint(cached_endpoint, expected_identity)
+            ok, ident, err, critical = self._verify_endpoint(
+                cached_endpoint,
+                expected_identity,
+                deadline=deadline,
+                cancel_event=cancel_event,
+            )
             if ok or critical:
                 return ok, ident, cached_endpoint, err, critical
             last_error = err
 
-        # 2. Fallback to SSDP rediscovery
-        candidates = self._camera.discover()
+        # 2. Fallback to SSDP rediscovery only if recovery window remains
+        remaining = deadline - self._clock.now()
+        if remaining <= 0 or (cancel_event is not None and cancel_event.is_set()):
+            return False, None, None, last_error, None
+
+        candidates = self._camera.discover(timeout=min(self._policy.status_timeout_s, remaining))
         checked = 0
         for candidate in candidates:
+            if self._clock.now() >= deadline or (cancel_event is not None and cancel_event.is_set()):
+                break
             if candidate.endpoint in tried:
                 continue
             if checked >= self._policy.recovery_max_candidates:
                 break
             tried.add(candidate.endpoint)
             checked += 1
-            ok, ident, err, critical = self._verify_endpoint(candidate.endpoint, expected_identity)
+            ok, ident, err, critical = self._verify_endpoint(
+                candidate.endpoint,
+                expected_identity,
+                deadline=deadline,
+                cancel_event=cancel_event,
+            )
             if ok or critical:
                 return ok, ident, candidate.endpoint, err, critical
             last_error = err
@@ -313,11 +350,24 @@ class RecoveryManager:
         self,
         endpoint: str,
         expected_identity: CameraIdentity | None,
+        *,
+        deadline: float,
+        cancel_event: threading.Event | None,
     ) -> tuple[bool, CameraIdentity | None, str, str | None]:
+        remaining = deadline - self._clock.now()
+        if remaining <= 0:
+            return False, None, "recovery window elapsed", None
+        if cancel_event is not None and cancel_event.is_set():
+            return False, None, "cancelled", None
+
         self._camera.connect(endpoint)
-        ident, err = self._camera.verify_identity()
+        ident, err = self._camera.verify_identity(timeout=min(self._policy.status_timeout_s, remaining))
         if ident is None:
             return False, None, err or f"identity check failed for {endpoint}", None
+        if self._clock.now() > deadline:
+            return False, None, "recovery window elapsed during identity check", None
+        if cancel_event is not None and cancel_event.is_set():
+            return False, None, "cancelled", None
         if expected_identity is not None and not expected_identity.matches(ident):
             return (
                 False,
@@ -326,21 +376,45 @@ class RecoveryManager:
                 None,
             )
 
-        ok, snap = self._engine.verify_readiness(reason="recovery readiness verification")
-        if ok:
-            return True, ident, "", None
+        remaining = deadline - self._clock.now()
+        if remaining <= 0:
+            return False, ident, "recovery window elapsed before readiness check", None
+
+        ok, snap = self._engine.verify_readiness(
+            reason="recovery readiness verification",
+            timeout=min(self._policy.status_timeout_s, remaining),
+        )
+        if self._clock.now() > deadline:
+            if self._engine.state is EngineState.IDLE:
+                self._engine.mark_unknown("recovery window elapsed during readiness check")
+            return False, ident, "recovery window elapsed during readiness check", None
         if snap.critical_intervention_reason:
             return False, ident, snap.critical_intervention_reason, snap.critical_intervention_reason
+        if ok:
+            return True, ident, "", None
 
         # If camera is NotReady after reconnect, attempt startRecMode once then re-verify.
         if snap.ok and snap.camera_status == "NotReady":
-            rec_ok, rec_msg = self._camera.ensure_rec_mode()
+            remaining = deadline - self._clock.now()
+            if remaining <= 0 or (cancel_event is not None and cancel_event.is_set()):
+                return False, ident, "recovery window elapsed before startRecMode", None
+            rec_ok, rec_msg = self._camera.ensure_rec_mode(timeout=min(self._policy.status_timeout_s, remaining))
             if rec_ok:
-                ok2, snap2 = self._engine.verify_readiness(reason="recovery readiness after startRecMode")
-                if ok2:
-                    return True, ident, "", None
+                remaining = deadline - self._clock.now()
+                if remaining <= 0 or (cancel_event is not None and cancel_event.is_set()):
+                    return False, ident, "recovery window elapsed after startRecMode", None
+                ok2, snap2 = self._engine.verify_readiness(
+                    reason="recovery readiness after startRecMode",
+                    timeout=min(self._policy.status_timeout_s, remaining),
+                )
+                if self._clock.now() > deadline:
+                    if self._engine.state is EngineState.IDLE:
+                        self._engine.mark_unknown("recovery window elapsed after startRecMode")
+                    return False, ident, "recovery window elapsed after startRecMode", None
                 if snap2.critical_intervention_reason:
                     return False, ident, snap2.critical_intervention_reason, snap2.critical_intervention_reason
+                if ok2:
+                    return True, ident, "", None
             else:
                 return False, ident, rec_msg, None
 

@@ -319,6 +319,53 @@ class CaptureEngineTests(unittest.TestCase):
         self.assertGreaterEqual(clock.now(), 100.0)  # exposure-aware deadline = 30 + 2.5*30 = 105s
         self.assertLessEqual(frame.api_requests, 20)
 
+    def test_waiting_ready_caps_blocking_network_timeout_to_60s_deadline(self) -> None:
+        """Audit finding 2: WAITING_READY must cap read_snapshot timeout so blocking I/O cannot overshoot 60s."""
+        clock = FakeClock(0.0)
+        cam = SimulatedCameraLink(clock, act_duration_s=0.0, snapshot_duration_s=0.0)
+        engine = CaptureEngine(cam, clock=clock)
+        engine.verify_readiness()
+
+        t_ack_start = clock.now()
+        observed_timeouts: list[float] = []
+
+        # Each read_snapshot blocks for min(timeout, 9.0) seconds while returning StillSaving
+        def _blocking_snapshot(*, timeout: float = 10.0) -> CameraSnapshot:
+            observed_timeouts.append(timeout)
+            clock.advance(min(timeout, 9.0))
+            return busy_snapshot("StillSaving")
+
+        cam.read_snapshot = _blocking_snapshot  # type: ignore[method-assign]
+        frame = LogicalFrame("F0001", 1, now=clock.now)
+        res = engine.execute_capture(frame)
+
+        elapsed_waiting = clock.now() - t_ack_start
+        self.assertEqual(frame.state, FrameState.ACKNOWLEDGED)
+        self.assertEqual(res.engine_state, EngineState.UNKNOWN)
+        self.assertTrue(res.needs_recovery)
+        self.assertLessEqual(elapsed_waiting, 60.0 + 1e-6)
+        # Final call near deadline must have received a capped timeout < 10.0s
+        self.assertLess(observed_timeouts[-1], 10.0)
+
+    def test_waiting_ready_rejects_late_ready_after_60s_deadline(self) -> None:
+        """Audit finding 2: if a blocking call overshoots 60s, WAITING_READY must time out rather than succeed late."""
+        clock = FakeClock(0.0)
+        cam = SimulatedCameraLink(clock, act_duration_s=0.0, snapshot_duration_s=0.0)
+        engine = CaptureEngine(cam, clock=clock)
+        engine.verify_readiness()
+
+        def _overshooting_ready(*, timeout: float = 10.0) -> CameraSnapshot:
+            clock.advance(61.0)
+            return ready_snapshot()
+
+        cam.read_snapshot = _overshooting_ready  # type: ignore[method-assign]
+        frame = LogicalFrame("F0001", 1, now=clock.now)
+        res = engine.execute_capture(frame)
+
+        self.assertEqual(frame.state, FrameState.ACKNOWLEDGED)
+        self.assertEqual(res.engine_state, EngineState.UNKNOWN)
+        self.assertTrue(res.needs_recovery)
+
 
 if __name__ == "__main__":
     unittest.main()

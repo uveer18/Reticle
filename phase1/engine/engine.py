@@ -147,9 +147,15 @@ class CaptureEngine:
             )
         return False
 
-    def verify_readiness(self, *, reason: str = "readiness check") -> tuple[bool, CameraSnapshot]:
+    def verify_readiness(
+        self,
+        *,
+        reason: str = "readiness check",
+        timeout: float | None = None,
+    ) -> tuple[bool, CameraSnapshot]:
         """Read a fresh camera snapshot and update engine readiness."""
-        snap = self._camera.read_snapshot(timeout=self._policy.status_timeout_s)
+        effective_timeout = self._policy.status_timeout_s if timeout is None else timeout
+        snap = self._camera.read_snapshot(timeout=effective_timeout)
         ok = self.confirm_readiness(snap, reason=reason)
         return ok, snap
 
@@ -498,6 +504,20 @@ class CaptureEngine:
                     shutter_attempted=True,
                 )
 
+            remaining_before = deadline - self._clock.now()
+            if remaining_before <= 0:
+                reason = f"WAITING_READY timeout after {self._policy.ready_timeout_s:.0f}s"
+                frame.note_post_ack_readiness_fault(reason)
+                self._sm.transition(EngineState.UNKNOWN, reason, frame_id=frame.frame_id)
+                return CaptureStepResult(
+                    frame_id=frame.frame_id,
+                    frame_state=frame.state,
+                    engine_state=self._sm.state,
+                    needs_recovery=True,
+                    reason=reason,
+                    shutter_attempted=True,
+                )
+
             if not frame.can_make_api_request:
                 reason = "WAITING_READY frame API budget exhausted"
                 frame.note_post_ack_readiness_fault(reason)
@@ -512,8 +532,23 @@ class CaptureEngine:
                 )
 
             frame.consume_api_request("getEvent(waiting_ready)")
-            snap = self._camera.read_snapshot(timeout=self._policy.status_timeout_s)
+            call_timeout = min(self._policy.status_timeout_s, remaining_before)
+            snap = self._camera.read_snapshot(timeout=call_timeout)
             self._last_snapshot = snap
+
+            # Strictly enforce the 60s bound even if a blocking network call overshot.
+            if self._clock.now() > deadline:
+                reason = f"WAITING_READY timeout after {self._policy.ready_timeout_s:.0f}s"
+                frame.note_post_ack_readiness_fault(reason)
+                self._sm.transition(EngineState.UNKNOWN, reason, frame_id=frame.frame_id)
+                return CaptureStepResult(
+                    frame_id=frame.frame_id,
+                    frame_state=frame.state,
+                    engine_state=self._sm.state,
+                    needs_recovery=True,
+                    reason=reason,
+                    shutter_attempted=True,
+                )
 
             if snap.is_ready_for_capture:
                 self._update_exposure_from_snapshot(snap)

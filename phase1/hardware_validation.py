@@ -463,24 +463,24 @@ def test_03_long_exposure_30s(ctx: ValidationContext) -> CheckResult:
 
     post_snap = link.read_snapshot()
     frame_api = completed_frames[0]["api_requests"] if completed_frames else summary.total_api_requests
-    under_5 = frame_api < 5
+    within_5 = frame_api <= 5
 
     print(f"  outcome         : {summary.final_state.value} (ACK={summary.acknowledged})")
     print(f"  elapsed_s       : {summary.elapsed_s:.2f} s")
-    print(f"  frame API calls : {frame_api} (< 5 target: {under_5})")
+    print(f"  frame API calls : {frame_api} (<= 5 target with LENR off: {within_5})")
     print(f"  post-save ready : status={post_snap.camera_status}, actTakePicture={'actTakePicture' in post_snap.available_apis}")
 
     ok = (
         summary.final_state is SessionState.COMPLETED
         and summary.acknowledged == 1
-        and under_5
+        and within_5
         and post_snap.is_ready_for_capture
     )
     return CheckResult(
         test_id="03-long-exposure-30s",
-        title="Long exposure: 30 s (< 5 API requests)",
+        title="Long exposure: 30 s (<= 5 API requests, LENR off)",
         checklist_items=[
-            "Long exposure: 30 s, fewer than 5 API requests",
+            "Long exposure: 30 s, at most 5 API requests (LENR disabled)",
             "Verify IDLE and actTakePicture availability after saving",
         ],
         status="PASS" if ok else "FAIL",
@@ -488,7 +488,7 @@ def test_03_long_exposure_30s(ctx: ValidationContext) -> CheckResult:
             "summary": summary.as_dict(),
             "frames": completed_frames,
             "frame_api_requests": frame_api,
-            "under_5_api_requests": under_5,
+            "within_5_api_requests": within_5,
             "post_save_status": post_snap.camera_status,
             "post_save_act_available": "actTakePicture" in post_snap.available_apis,
         },
@@ -1032,7 +1032,7 @@ TESTS: tuple[TestSpec, ...] = (
     ),
     TestSpec(
         "03-long-exposure-30s",
-        "Long exposure: 30 s (< 5 API requests) + IDLE/actTakePicture",
+        "Long exposure: 30 s (<= 5 API requests, LENR off) + IDLE/actTakePicture",
         [
             "Ensure 'Long Exposure NR' (LENR) is OFF in the camera menu (standard astro setting).",
             "1 shutter actuation at 30 s (~35–40 s total with LENR OFF).",

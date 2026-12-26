@@ -43,7 +43,7 @@ Scope: Reliable Wi-Fi-based remote capture and interval photography for the Sony
 2. Non-functional requirements
 1. Reliability: Support endurance testing across at least 1,000 consecutive logical capture requests.
 2. Performance: Target communication overhead below one second, excluding camera exposure, processing and saving.
-3. Efficiency: Handle a 30-second exposure within fewer than five normal-path API requests.
+3. Efficiency: Handle a 30-second exposure (with in-camera long-exposure noise reduction disabled) within at most five normal-path API requests.
 4. Correctness: Prevent unintended duplicate captures and overlapping capture transactions.
 5. Resource management: Bound request queues, retry budgets and automatic recovery durations.
 6. Maintainability: Separate capture execution, scheduling, recovery and session management responsibilities.

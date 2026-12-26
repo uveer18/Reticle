@@ -73,6 +73,7 @@ class SessionSummary:
     ambiguous: int = 0
     total_retries: int = 0
     total_api_requests: int = 0
+    max_api_requests_per_frame: int = 0
     post_ack_readiness_faults: int = 0
 
     recovery_episodes: int = 0
@@ -112,6 +113,7 @@ class SessionSummary:
             },
             "retries": self.total_retries,
             "total_api_requests": self.total_api_requests,
+            "max_api_requests_per_frame": self.max_api_requests_per_frame,
             "post_ack_readiness_faults": self.post_ack_readiness_faults,
             "recovery": {
                 "episodes": self.recovery_episodes,
@@ -157,6 +159,7 @@ class CaptureSession:
         intervention_handler: InterventionHandler | None = None,
         on_abnormal_termination: TerminationNotifier | None = None,
         on_frame_finalized: Callable[[LogicalFrame], None] | None = None,
+        on_frame_completed: Callable[[LogicalFrame], None] | None = None,
     ) -> None:
         if not (1 <= target_frames <= MAX_SESSION_FRAMES):
             raise ValueError(f"target_frames must be in [1, {MAX_SESSION_FRAMES}], got {target_frames}")
@@ -173,6 +176,7 @@ class CaptureSession:
         )
         self._on_abnormal_termination = on_abnormal_termination
         self._on_frame_finalized = on_frame_finalized
+        self._on_frame_completed = on_frame_completed
 
         self._cancel_event = threading.Event()
         self._wake_event = threading.Event()
@@ -207,11 +211,13 @@ class CaptureSession:
 
         # Session accounting (strictly bounded memory for 1,000–9,999 frame runs)
         self._finalized_ids: set[str] = set()
+        self._metrics_recorded_ids: set[str] = set()
         self._acknowledged = 0
         self._failed = 0
         self._ambiguous = 0
         self._total_retries = 0
         self._total_api_requests = 0
+        self._max_api_requests_per_frame = 0
         self._post_ack_readiness_faults = 0
         self._failures: deque[FailureRecord] = deque(maxlen=policy.max_failure_records)
         self._failures_dropped = 0
@@ -619,11 +625,18 @@ class CaptureSession:
             self._on_frame_finalized(frame)
 
     def _accumulate_frame_metrics(self, frame: LogicalFrame) -> None:
-        """Called once a frame's transaction (including WAITING_READY) finishes."""
+        """Called once a frame's full transaction (including WAITING_READY) finishes."""
+        if frame.frame_id in self._metrics_recorded_ids:
+            return
+        self._metrics_recorded_ids.add(frame.frame_id)
         self._total_retries += frame.retries
         self._total_api_requests += frame.api_requests
+        if frame.api_requests > self._max_api_requests_per_frame:
+            self._max_api_requests_per_frame = frame.api_requests
         if frame.readiness_fault_after_ack:
             self._post_ack_readiness_faults += 1
+        if self._on_frame_completed is not None:
+            self._on_frame_completed(frame)
 
     def _resolve_in_flight_on_terminate(self, frame: LogicalFrame | None, reason: str) -> None:
         if frame is not None and not frame.is_finalized:
@@ -660,6 +673,7 @@ class CaptureSession:
             ambiguous=self._ambiguous,
             total_retries=self._total_retries,
             total_api_requests=self._total_api_requests,
+            max_api_requests_per_frame=self._max_api_requests_per_frame,
             post_ack_readiness_faults=self._post_ack_readiness_faults,
             recovery_episodes=self.recovery.episodes,
             recovery_attempts=self.recovery.total_attempts,

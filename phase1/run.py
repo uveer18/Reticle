@@ -98,7 +98,7 @@ def main(argv: list[str] | None = None) -> int:
         policy=DEFAULT_POLICY,
         trace=recorder,
         intervention_handler=handler,
-        on_frame_finalized=lambda f: print(
+        on_frame_completed=lambda f: print(
             f"  frame {f.frame_id} ({f.sequence}/{args.count}) -> {f.state.value} "
             f"(attempts={f.shutter_attempts}, api={f.api_requests})"
         ),

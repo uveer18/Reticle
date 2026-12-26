@@ -24,18 +24,19 @@ from phase1.tests.support import FakeClock, SimulatedCameraLink
 
 class EnduranceTests(unittest.TestCase):
     def test_1000_frame_interval_endurance_with_injected_faults(self) -> None:
-        """NFR 1: 1,000 consecutive logical frames with periodic retries, ambiguity, and disconnects."""
+        """NFR 1: 1,000 consecutive logical frames with periodic retries, ambiguity, and post-ACK polling."""
         clock = FakeClock(0.0)
         cam = SimulatedCameraLink(
             clock,
             act_duration_s=0.05,
             snapshot_duration_s=0.005,
-            ready_polls_after_ack=0,
+            ready_polls_after_ack=2,
         )
         # Bounded trace (500 records) verifies bounded memory over long runs.
         trace = MemoryTrace(limit=500)
-        seen_ids: set[str] = set()
-        max_api_per_frame = 0
+        finalized_ids: set[str] = set()
+        completed_api_counts: dict[str, int] = {}
+        pre_ack_api_counts: dict[str, int] = {}
 
         # Deterministic fault injection on take_picture:
         # - Every 100th call: definitive retryable 51 (recovers and succeeds on attempt 2)
@@ -62,11 +63,14 @@ class EnduranceTests(unittest.TestCase):
 
         cam.take_picture = _faulty_take  # type: ignore[method-assign]
 
-        def _on_frame(frame) -> None:
-            nonlocal max_api_per_frame
-            self.assertNotIn(frame.frame_id, seen_ids)
-            seen_ids.add(frame.frame_id)
-            max_api_per_frame = max(max_api_per_frame, frame.api_requests)
+        def _on_finalized(frame) -> None:
+            self.assertNotIn(frame.frame_id, finalized_ids)
+            finalized_ids.add(frame.frame_id)
+            pre_ack_api_counts[frame.frame_id] = frame.api_requests
+
+        def _on_completed(frame) -> None:
+            self.assertNotIn(frame.frame_id, completed_api_counts)
+            completed_api_counts[frame.frame_id] = frame.api_requests
 
         session = CaptureSession(
             cam,
@@ -75,30 +79,52 @@ class EnduranceTests(unittest.TestCase):
             interval_s=2.0,
             clock=clock,
             trace=trace,
-            on_frame_finalized=_on_frame,
+            on_frame_finalized=_on_finalized,
+            on_frame_completed=_on_completed,
         )
         summary = session.run()
 
         self.assertEqual(summary.final_state, SessionState.COMPLETED)
         self.assertEqual(summary.finalized, 1000)
-        self.assertEqual(len(seen_ids), 1000)
+        self.assertEqual(len(finalized_ids), 1000)
+        self.assertEqual(len(completed_api_counts), 1000)
         self.assertEqual(summary.failed, 0)
         self.assertGreater(summary.ambiguous, 0)
         self.assertGreater(summary.total_retries, 0)
         self.assertEqual(summary.acknowledged + summary.ambiguous + summary.failed, 1000)
+
+        # Audit finding 6: complete per-frame API consumption MUST include post-ACK WAITING_READY polls.
+        max_api_per_frame = max(completed_api_counts.values())
+        self.assertEqual(sum(completed_api_counts.values()), summary.total_api_requests)
+        self.assertEqual(max_api_per_frame, summary.max_api_requests_per_frame)
         self.assertLessEqual(max_api_per_frame, 20)
+        # With ready_polls_after_ack=2, every ACK frame spent >= 3 additional post-ACK readiness polls
+        ack_post_deltas = [
+            completed_api_counts[fid] - pre_ack_api_counts[fid]
+            for fid in completed_api_counts
+            if completed_api_counts[fid] > pre_ack_api_counts[fid]
+        ]
+        self.assertEqual(len(ack_post_deltas), summary.acknowledged)
+        self.assertTrue(all(delta >= 3 for delta in ack_post_deltas))
         self.assertLessEqual(len(trace.records), 500)
         self.assertTrue(summary.simulated)
 
     def test_1000_frame_immediate_mode_endurance(self) -> None:
         clock = FakeClock(0.0)
-        cam = SimulatedCameraLink(clock, act_duration_s=0.02, snapshot_duration_s=0.002)
+        cam = SimulatedCameraLink(
+            clock,
+            act_duration_s=0.02,
+            snapshot_duration_s=0.002,
+            ready_polls_after_ack=1,
+        )
+        completed_api: list[int] = []
         session = CaptureSession(
             cam,
             target_frames=1000,
             mode=SchedulerMode.IMMEDIATE,
             auto_refill_immediate=True,
             clock=clock,
+            on_frame_completed=lambda f: completed_api.append(f.api_requests),
         )
         summary = session.run()
 
@@ -108,6 +134,11 @@ class EnduranceTests(unittest.TestCase):
         self.assertEqual(summary.failed, 0)
         self.assertEqual(summary.ambiguous, 0)
         self.assertEqual(cam.shots_taken, 1000)
+        self.assertEqual(len(completed_api), 1000)
+        self.assertEqual(sum(completed_api), summary.total_api_requests)
+        # 1 actTakePicture + 2 WAITING_READY snapshots (1 busy + 1 idle) = 3 calls per frame
+        self.assertTrue(all(calls >= 3 for calls in completed_api))
+        self.assertLessEqual(summary.max_api_requests_per_frame, 20)
 
 
 class Phase0HttpSimulatorIntegrationTests(unittest.TestCase):

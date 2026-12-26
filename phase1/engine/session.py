@@ -17,7 +17,7 @@ from collections import deque
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
-from .camera import CameraIdentity, CameraLink
+from .camera import CameraIdentity, CameraLink, RawConfigResult, RawValidationStatus
 from .clock import Clock, MonotonicClock
 from .engine import CaptureEngine
 from .frame import FrameAllocator, LogicalFrame
@@ -67,6 +67,7 @@ class SessionSummary:
     simulated: bool
     endpoint: str | None
     identity: dict[str, Any] | None
+    raw_validation: dict[str, Any] | None = None
 
     acknowledged: int = 0
     failed: int = 0
@@ -106,6 +107,7 @@ class SessionSummary:
             "simulated": self.simulated,
             "endpoint": self.endpoint,
             "identity": self.identity,
+            "raw_validation": self.raw_validation,
             "outcomes": {
                 "acknowledged": self.acknowledged,
                 "failed": self.failed,
@@ -153,6 +155,9 @@ class CaptureSession:
         mode: SchedulerMode = SchedulerMode.INTERVAL,
         interval_s: float | None = None,
         auto_refill_immediate: bool = True,
+        require_raw: bool = True,
+        enforce_raw: bool = True,
+        raw_confirmed_on_camera: bool = False,
         policy: Policy = DEFAULT_POLICY,
         clock: Clock | None = None,
         trace: Trace | None = None,
@@ -168,6 +173,9 @@ class CaptureSession:
         self._mode = mode
         self._interval_s = interval_s
         self._auto_refill_immediate = auto_refill_immediate
+        self._require_raw = require_raw
+        self._enforce_raw = enforce_raw
+        self._raw_confirmed_on_camera = raw_confirmed_on_camera
         self._policy = policy
         self._clock: Clock = clock or MonotonicClock()
         self._trace = trace
@@ -208,6 +216,7 @@ class CaptureSession:
 
         self._identity: CameraIdentity | None = None
         self._cached_endpoint: str | None = camera.endpoint or None
+        self._raw_validation: RawConfigResult | None = None
 
         # Session accounting (strictly bounded memory for 1,000–9,999 frame runs)
         self._finalized_ids: set[str] = set()
@@ -326,7 +335,50 @@ class CaptureSession:
             if exp_s is not None:
                 self.engine.set_known_exposure(exp_s)
 
+        raw_ok, raw_reason = self._validate_raw_configuration()
+        if not raw_ok:
+            return False, raw_reason, True
+
         return True, "", False
+
+    def _validate_raw_configuration(self) -> tuple[bool, str]:
+        """Enforce or explicitly validate RAW capture before starting a session (NFR 9)."""
+        if not self._require_raw:
+            self._raw_validation = RawConfigResult(
+                status=RawValidationStatus.SKIPPED,
+                detail="require_raw=False; operator opted out of RAW requirement",
+            )
+            return True, ""
+
+        res = self._camera.ensure_raw_capture(enforce=self._enforce_raw)
+        if res.status in (RawValidationStatus.VERIFIED, RawValidationStatus.ENFORCED):
+            self._raw_validation = res
+            if self._trace is not None:
+                self._trace.event("raw_validation", **res.as_dict())
+            return True, ""
+
+        if res.status is RawValidationStatus.UNSUPPORTED_BY_API:
+            if self._raw_confirmed_on_camera:
+                confirmed = RawConfigResult(
+                    status=RawValidationStatus.OPERATOR_CONFIRMED,
+                    detail=f"operator confirmed RAW on camera ({res.detail})",
+                )
+                self._raw_validation = confirmed
+                if self._trace is not None:
+                    self._trace.event("raw_validation", **confirmed.as_dict())
+                return True, ""
+            self._raw_validation = res
+            if self._trace is not None:
+                self._trace.event("raw_validation", **res.as_dict())
+            return False, (
+                "RAW capture cannot be verified over the camera API; "
+                "confirm RAW is configured on the camera before starting"
+            )
+
+        self._raw_validation = res
+        if self._trace is not None:
+            self._trace.event("raw_validation", **res.as_dict())
+        return False, res.detail or f"RAW validation failed ({res.status.value})"
 
     def _run_loop(self) -> None:
         self.scheduler.start()
@@ -582,6 +634,20 @@ class CaptureSession:
             if rec.outcome is RecoveryOutcome.RECOVERED:
                 self._identity = rec.identity or self._identity
                 self._cached_endpoint = rec.endpoint or self._cached_endpoint
+                if phase == "init":
+                    raw_ok, raw_reason = self._validate_raw_configuration()
+                    if not raw_ok:
+                        current_reason = raw_reason
+                        current_critical = True
+                        self._record_failure(active_frame_id, "raw_validation_failed", raw_reason)
+                        self.recovery.recover(
+                            raw_reason,
+                            expected_identity=self._identity,
+                            cached_endpoint=self._cached_endpoint,
+                            critical=True,
+                            cancel_event=self._cancel_event,
+                        )
+                        continue
                 self._sm.transition(
                     SessionState.RUNNING,
                     "user-authorized, verified recovery",
@@ -668,6 +734,7 @@ class CaptureSession:
             simulated=self._camera.is_simulated,
             endpoint=self._cached_endpoint,
             identity=self._identity.as_dict() if self._identity else None,
+            raw_validation=self._raw_validation.as_dict() if self._raw_validation else None,
             acknowledged=self._acknowledged,
             failed=self._failed,
             ambiguous=self._ambiguous,

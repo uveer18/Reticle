@@ -165,11 +165,25 @@ class Phase0HttpSimulatorIntegrationTests(unittest.TestCase):
         recorder = Recorder(trace_path, echo=False, simulated=True)
         link = SonyCameraLink(endpoint, recorder=recorder)
 
+        # Phase 0's A7 II simulator does not expose stillQuality API: without explicit
+        # on-camera RAW confirmation, session must refuse to start.
+        unconfirmed = CaptureSession(
+            link,
+            target_frames=1,
+            mode=SchedulerMode.IMMEDIATE,
+            auto_refill_immediate=True,
+            trace=recorder,
+        )
+        unconfirmed_summary = unconfirmed.run()
+        self.assertEqual(unconfirmed_summary.final_state, SessionState.TERMINATED)
+        self.assertEqual(unconfirmed_summary.raw_validation["status"], "UNSUPPORTED_BY_API")
+
         session = CaptureSession(
             link,
             target_frames=3,
             mode=SchedulerMode.IMMEDIATE,
             auto_refill_immediate=True,
+            raw_confirmed_on_camera=True,
             trace=recorder,
         )
         summary = session.run()
@@ -177,6 +191,7 @@ class Phase0HttpSimulatorIntegrationTests(unittest.TestCase):
         self.assertEqual(summary.final_state, SessionState.COMPLETED)
         self.assertEqual(summary.acknowledged, 3)
         self.assertEqual(summary.finalized, 3)
+        self.assertEqual(summary.raw_validation["status"], "OPERATOR_CONFIRMED")
         self.assertTrue(summary.simulated)
         self.assertTrue(trace_path.exists())
         lines = trace_path.read_text(encoding="utf-8").splitlines()
@@ -193,6 +208,7 @@ class Phase0HttpSimulatorIntegrationTests(unittest.TestCase):
             target_frames=1,
             mode=SchedulerMode.IMMEDIATE,
             auto_refill_immediate=True,
+            raw_confirmed_on_camera=True,
             trace=recorder,
         )
         summary = session.run()

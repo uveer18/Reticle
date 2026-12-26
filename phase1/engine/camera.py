@@ -86,6 +86,64 @@ class ShutterCallOutcome(enum.Enum):
     AMBIGUOUS = "AMBIGUOUS"
 
 
+class RawValidationStatus(enum.Enum):
+    """Outcome of pre-session RAW capture validation/enforcement (NFR 9)."""
+
+    VERIFIED = "VERIFIED"
+    ENFORCED = "ENFORCED"
+    OPERATOR_CONFIRMED = "OPERATOR_CONFIRMED"
+    NOT_RAW = "NOT_RAW"
+    UNSUPPORTED_BY_API = "UNSUPPORTED_BY_API"
+    SKIPPED = "SKIPPED"
+    ERROR = "ERROR"
+
+
+def is_raw_quality(value: str | None) -> bool:
+    """True when a Sony stillQuality string includes RAW (e.g. 'RAW', 'RAW+JPEG')."""
+    return bool(value and "RAW" in value.upper())
+
+
+def pick_raw_option(candidates: list[str] | tuple[str, ...]) -> str | None:
+    """Choose the camera-advertised RAW stillQuality option (preferring RAW, then RAW+JPEG)."""
+    for item in candidates:
+        if item.strip().upper() == "RAW":
+            return item
+    for item in candidates:
+        if item.strip().upper() == "RAW+JPEG":
+            return item
+    for item in candidates:
+        if is_raw_quality(item):
+            return item
+    return None
+
+
+@dataclass(frozen=True)
+class RawConfigResult:
+    """Result of checking or enforcing RAW capture configuration before session start."""
+
+    status: RawValidationStatus
+    current_quality: str | None = None
+    available_qualities: tuple[str, ...] = ()
+    detail: str = ""
+
+    @property
+    def ok(self) -> bool:
+        return self.status in (
+            RawValidationStatus.VERIFIED,
+            RawValidationStatus.ENFORCED,
+            RawValidationStatus.OPERATOR_CONFIRMED,
+            RawValidationStatus.SKIPPED,
+        )
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "status": self.status.value,
+            "current_quality": self.current_quality,
+            "available_qualities": list(self.available_qualities),
+            "detail": self.detail,
+        }
+
+
 def _xml_local_name(tag: str) -> str:
     return tag.rsplit("}", 1)[-1]
 
@@ -202,6 +260,7 @@ class CameraSnapshot:
     storage_status: str | None = None
     shutter_speed: str | None = None
     exposure_s: float | None = None
+    still_quality: str | None = None
     transport_error: str | None = None
     error_code: int | None = None
     error_message: str | None = None
@@ -326,6 +385,13 @@ class CameraLink(Protocol):
 
     def ensure_rec_mode(self, *, timeout: float | None = None) -> tuple[bool, str]: ...
 
+    def ensure_raw_capture(
+        self,
+        *,
+        enforce: bool = True,
+        timeout: float | None = None,
+    ) -> RawConfigResult: ...
+
     def read_snapshot(self, *, timeout: float = 10.0) -> CameraSnapshot: ...
 
     def read_shutter_speed(self) -> tuple[str | None, float | None]: ...
@@ -382,6 +448,30 @@ def _extract_shutter_speed(events_map: dict[str, dict[str, Any]]) -> str | None:
         if val is not None:
             return str(val)
     return None
+
+
+def _extract_still_quality(events_map: dict[str, dict[str, Any]]) -> str | None:
+    obj = events_map.get("stillQuality")
+    if isinstance(obj, dict):
+        val = obj.get("stillQuality")
+        if val is not None:
+            return str(val)
+    return None
+
+
+def _parse_still_quality_payload(payload: Any) -> tuple[str | None, list[str]]:
+    """Parse Sony getStillQuality / getAvailableStillQuality result payloads."""
+    if not isinstance(payload, list) or not payload:
+        return None, []
+    head = payload[0]
+    if isinstance(head, dict):
+        cur = head.get("stillQuality")
+        cands = head.get("candidate")
+        return (
+            str(cur) if cur is not None else None,
+            [str(x) for x in cands] if isinstance(cands, list) else [],
+        )
+    return None, []
 
 
 class SonyCameraLink:
@@ -562,6 +652,104 @@ class SonyCameraLink:
             return False, f"startRecMode failed: {res.error_message}"
         return True, "startRecMode issued"
 
+    def ensure_raw_capture(
+        self,
+        *,
+        enforce: bool = True,
+        timeout: float | None = None,
+    ) -> RawConfigResult:
+        """Validate or enforce RAW still quality over the Sony API (NFR 9).
+
+        When the camera firmware does not expose ``stillQuality`` (as measured on
+        Sony A7 II Smart Remote Control SR/4.30), returns ``UNSUPPORTED_BY_API``
+        so the session can require explicit operator confirmation rather than
+        silently assuming RAW.
+        """
+        camera = self._require_camera()
+        call_timeout = timeout if timeout is not None else 10.0
+        if call_timeout <= 0:
+            return RawConfigResult(status=RawValidationStatus.ERROR, detail="RAW validation deadline exceeded")
+
+        caps = camera.capabilities
+        current: str | None = None
+        candidates: list[str] = []
+
+        if caps.supports("getAvailableStillQuality") and caps.is_available("getAvailableStillQuality"):
+            res = camera.rpc.call("getAvailableStillQuality", timeout=call_timeout)
+            if not res.ok:
+                return RawConfigResult(
+                    status=RawValidationStatus.ERROR,
+                    detail=f"getAvailableStillQuality failed: {res.error_message}",
+                )
+            current, candidates = _parse_still_quality_payload(res.result)
+        elif caps.supports("getStillQuality") and caps.is_available("getStillQuality"):
+            res = camera.rpc.call("getStillQuality", timeout=call_timeout)
+            if not res.ok:
+                return RawConfigResult(
+                    status=RawValidationStatus.ERROR,
+                    detail=f"getStillQuality failed: {res.error_message}",
+                )
+            current, candidates = _parse_still_quality_payload(res.result)
+        else:
+            snap = self.read_snapshot(timeout=call_timeout)
+            if snap.ok and snap.still_quality is not None:
+                current = snap.still_quality
+
+        if current is None:
+            return RawConfigResult(
+                status=RawValidationStatus.UNSUPPORTED_BY_API,
+                detail="camera firmware does not expose stillQuality over the API; verify RAW on-camera",
+            )
+
+        if is_raw_quality(current):
+            return RawConfigResult(
+                status=RawValidationStatus.VERIFIED,
+                current_quality=current,
+                available_qualities=tuple(candidates),
+                detail=f"camera reports RAW stillQuality={current!r}",
+            )
+
+        if enforce and caps.supports("setStillQuality") and caps.is_available("setStillQuality"):
+            chosen = pick_raw_option(candidates)
+            if chosen is not None:
+                set_res = camera.rpc.call("setStillQuality", [{"stillQuality": chosen}], timeout=call_timeout)
+                if not set_res.ok:
+                    return RawConfigResult(
+                        status=RawValidationStatus.NOT_RAW,
+                        current_quality=current,
+                        available_qualities=tuple(candidates),
+                        detail=f"setStillQuality({chosen!r}) rejected: {set_res.error_message}",
+                    )
+                # Read back once to verify RAW took effect
+                observed: str | None = None
+                if caps.supports("getStillQuality") and caps.is_available("getStillQuality"):
+                    rb = camera.rpc.call("getStillQuality", timeout=call_timeout)
+                    if rb.ok:
+                        observed, _ = _parse_still_quality_payload(rb.result)
+                else:
+                    snap_after = self.read_snapshot(timeout=call_timeout)
+                    observed = snap_after.still_quality
+                if is_raw_quality(observed):
+                    return RawConfigResult(
+                        status=RawValidationStatus.ENFORCED,
+                        current_quality=observed,
+                        available_qualities=tuple(candidates),
+                        detail=f"enforced RAW stillQuality={observed!r}",
+                    )
+                return RawConfigResult(
+                    status=RawValidationStatus.NOT_RAW,
+                    current_quality=observed or current,
+                    available_qualities=tuple(candidates),
+                    detail=f"setStillQuality({chosen!r}) readback did not confirm RAW (observed={observed!r})",
+                )
+
+        return RawConfigResult(
+            status=RawValidationStatus.NOT_RAW,
+            current_quality=current,
+            available_qualities=tuple(candidates),
+            detail=f"camera stillQuality is {current!r} (not RAW) and cannot be switched to RAW via API",
+        )
+
     def read_snapshot(self, *, timeout: float = 10.0) -> CameraSnapshot:
         camera = self._require_camera()
         res = camera.get_event(polling=False, timeout=timeout)
@@ -588,6 +776,7 @@ class SonyCameraLink:
         storage_status = _extract_storage_status(events_map)
         shutter_str = _extract_shutter_speed(events_map)
         exp_s = shutter_seconds(shutter_str) if shutter_str is not None else None
+        still_quality = _extract_still_quality(events_map)
 
         return CameraSnapshot(
             camera_status=camera_status,
@@ -596,6 +785,7 @@ class SonyCameraLink:
             storage_status=storage_status,
             shutter_speed=shutter_str,
             exposure_s=exp_s,
+            still_quality=still_quality,
             latency_ms=res.latency_ms,
         )
 

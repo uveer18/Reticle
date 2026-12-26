@@ -16,8 +16,12 @@ from phase1.engine.camera import (  # noqa: E402
     CameraIdentity,
     CameraSnapshot,
     EndpointCandidate,
+    RawConfigResult,
+    RawValidationStatus,
     ShutterCallOutcome,
     ShutterResponse,
+    is_raw_quality,
+    pick_raw_option,
 )
 
 
@@ -145,6 +149,9 @@ class SimulatedCameraLink:
         self.storage_status = "Normal"
         self.camera_status = "IDLE"
         self.available_apis = set(DEFAULT_AVAILABLE_APIS)
+        self.still_quality: str | None = "RAW+JPEG"
+        self.available_still_qualities: tuple[str, ...] = ("RAW+JPEG", "Fine", "Standard")
+        self.can_set_still_quality = True
         self._busy_polls_left = 0
         self.shots_taken = 0
 
@@ -205,6 +212,44 @@ class SimulatedCameraLink:
         if self.disconnected or self._endpoint in self.unreachable_endpoints:
             return False, "camera unreachable"
         return True, "camera already IDLE"
+
+    def ensure_raw_capture(
+        self,
+        *,
+        enforce: bool = True,
+        timeout: float | None = None,
+    ) -> RawConfigResult:
+        self.calls.append({"op": "ensure_raw_capture", "enforce": enforce, "timeout": timeout, "t": self.clock.now()})
+        if self.disconnected or self._endpoint in self.unreachable_endpoints:
+            return RawConfigResult(status=RawValidationStatus.ERROR, detail="camera unreachable")
+        if self.still_quality is None:
+            return RawConfigResult(
+                status=RawValidationStatus.UNSUPPORTED_BY_API,
+                detail="camera firmware does not expose stillQuality over the API",
+            )
+        if is_raw_quality(self.still_quality):
+            return RawConfigResult(
+                status=RawValidationStatus.VERIFIED,
+                current_quality=self.still_quality,
+                available_qualities=self.available_still_qualities,
+                detail=f"camera reports RAW stillQuality={self.still_quality!r}",
+            )
+        if enforce and self.can_set_still_quality:
+            chosen = pick_raw_option(self.available_still_qualities)
+            if chosen is not None:
+                self.still_quality = chosen
+                return RawConfigResult(
+                    status=RawValidationStatus.ENFORCED,
+                    current_quality=chosen,
+                    available_qualities=self.available_still_qualities,
+                    detail=f"enforced RAW stillQuality={chosen!r}",
+                )
+        return RawConfigResult(
+            status=RawValidationStatus.NOT_RAW,
+            current_quality=self.still_quality,
+            available_qualities=self.available_still_qualities,
+            detail=f"camera stillQuality is {self.still_quality!r} (not RAW)",
+        )
 
     def read_shutter_speed(self) -> tuple[str | None, float | None]:
         self.calls.append({"op": "read_shutter_speed", "t": self.clock.now()})

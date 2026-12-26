@@ -217,6 +217,47 @@ class CameraClassificationTests(unittest.TestCase):
         shot = link.take_picture()
         self.assertEqual(shot.outcome, ShutterCallOutcome.ACKNOWLEDGED)
 
+    def test_sony_camera_link_ensure_raw_enforces_still_quality_and_verifies_readback(self) -> None:
+        """Audit finding 7: SonyCameraLink enforces RAW via setStillQuality + readback when supported."""
+        from phase1.engine.camera import RawValidationStatus
+
+        responses = [
+            _rpc("getApplicationInfo", payload={"result": ["Smart Remote Control", "2.1.4"]}),
+            _rpc("getVersions", payload={"result": [["1.0"]]}),
+            _rpc(
+                "getMethodTypes",
+                payload={
+                    "results": [
+                        ["getAvailableStillQuality", [], ["{...}"], "1.0"],
+                        ["getStillQuality", [], ["{...}"], "1.0"],
+                        ["setStillQuality", ["{...}"], [], "1.0"],
+                    ]
+                },
+            ),
+            _rpc(
+                "getAvailableApiList",
+                payload={"result": [["getAvailableStillQuality", "getStillQuality", "setStillQuality"]]},
+            ),
+            _rpc(
+                "getAvailableStillQuality",
+                payload={"result": [{"stillQuality": "Fine", "candidate": ["RAW+JPEG", "Fine", "Standard"]}]},
+            ),
+            _rpc("setStillQuality", payload={"result": []}),
+            _rpc("getStillQuality", payload={"result": [{"stillQuality": "RAW+JPEG"}]}),
+        ]
+
+        class _StubRpc:
+            is_simulated = True
+
+            def call(self, method, params=None, *, version="1.0", timeout=10.0):
+                return responses.pop(0)
+
+        link = SonyCameraLink("http://127.0.0.1:10000/sony/camera", client_factory=lambda _ep: _StubRpc())
+        link.verify_identity()
+        raw_res = link.ensure_raw_capture(enforce=True)
+        self.assertEqual(raw_res.status, RawValidationStatus.ENFORCED)
+        self.assertEqual(raw_res.current_quality, "RAW+JPEG")
+
     def test_simulated_camera_link_smoke(self) -> None:
         clock = FakeClock(0.0)
         sim = SimulatedCameraLink(clock)

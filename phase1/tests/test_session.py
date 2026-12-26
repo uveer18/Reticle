@@ -403,6 +403,78 @@ class CaptureSessionIntegrationTests(unittest.TestCase):
         self.assertEqual(session.scheduler.state, SchedulerState.INACTIVE)
         self.assertEqual(summary.failed, 1)
 
+    def test_raw_capture_enforced_when_camera_is_jpeg_and_settable(self) -> None:
+        """Audit finding 7: session enforces RAW when camera starts in JPEG-only and supports setStillQuality."""
+        clock = FakeClock(0.0)
+        cam = SimulatedCameraLink(clock)
+        cam.still_quality = "Fine"
+        cam.available_still_qualities = ("RAW+JPEG", "Fine", "Standard")
+        cam.can_set_still_quality = True
+
+        session = CaptureSession(cam, target_frames=1, mode=SchedulerMode.IMMEDIATE, clock=clock)
+        summary = session.run()
+
+        self.assertEqual(summary.final_state, SessionState.COMPLETED)
+        self.assertEqual(cam.still_quality, "RAW+JPEG")
+        self.assertEqual(summary.raw_validation["status"], "ENFORCED")
+
+    def test_raw_capture_blocks_session_when_jpeg_only_cannot_be_changed(self) -> None:
+        """Audit finding 7: session refuses to start if camera is JPEG-only and RAW cannot be set."""
+        clock = FakeClock(0.0)
+        cam = SimulatedCameraLink(clock)
+        cam.still_quality = "Fine"
+        cam.available_still_qualities = ("Fine", "Standard")
+        cam.can_set_still_quality = False
+
+        seen: list[InterventionRequest] = []
+        session = CaptureSession(
+            cam,
+            target_frames=1,
+            mode=SchedulerMode.IMMEDIATE,
+            clock=clock,
+            intervention_handler=lambda req: (seen.append(req) or UserDecision.TERMINATE),
+        )
+        summary = session.run()
+
+        self.assertEqual(summary.final_state, SessionState.TERMINATED)
+        self.assertEqual(cam.shots_taken, 0)
+        self.assertEqual(len(seen), 1)
+        self.assertTrue(seen[0].critical)
+        self.assertEqual(summary.raw_validation["status"], "NOT_RAW")
+
+    def test_raw_capture_requires_explicit_confirmation_when_api_lacks_still_quality(self) -> None:
+        """Audit finding 7: when firmware lacks stillQuality API (e.g. A7 II), require explicit operator confirmation."""
+        clock = FakeClock(0.0)
+        cam = SimulatedCameraLink(clock)
+        cam.still_quality = None  # API does not expose stillQuality (matches A7 II probe)
+        cam.available_still_qualities = ()
+
+        # Without explicit confirmation -> refuses to start
+        session1 = CaptureSession(
+            cam,
+            target_frames=1,
+            mode=SchedulerMode.IMMEDIATE,
+            clock=clock,
+            intervention_handler=lambda _req: UserDecision.TERMINATE,
+        )
+        summary1 = session1.run()
+        self.assertEqual(summary1.final_state, SessionState.TERMINATED)
+        self.assertEqual(cam.shots_taken, 0)
+        self.assertEqual(summary1.raw_validation["status"], "UNSUPPORTED_BY_API")
+
+        # With explicit on-camera confirmation -> starts and records provenance clearly
+        session2 = CaptureSession(
+            cam,
+            target_frames=1,
+            mode=SchedulerMode.IMMEDIATE,
+            clock=clock,
+            raw_confirmed_on_camera=True,
+        )
+        summary2 = session2.run()
+        self.assertEqual(summary2.final_state, SessionState.COMPLETED)
+        self.assertEqual(cam.shots_taken, 1)
+        self.assertEqual(summary2.raw_validation["status"], "OPERATOR_CONFIRMED")
+
 
 if __name__ == "__main__":
     unittest.main()

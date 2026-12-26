@@ -66,6 +66,16 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="automatically terminate instead of prompting when user intervention is required",
     )
+    parser.add_argument(
+        "--raw-confirmed",
+        action="store_true",
+        help="confirm RAW is configured on-camera when firmware does not expose stillQuality via API (e.g. Sony A7 II)",
+    )
+    parser.add_argument(
+        "--allow-non-raw",
+        action="store_true",
+        help="explicitly opt out of pre-session RAW capture validation",
+    )
     parser.add_argument("--quiet", action="store_true", help="suppress per-RPC console echo")
     return parser
 
@@ -95,6 +105,8 @@ def main(argv: list[str] | None = None) -> int:
         target_frames=args.count,
         mode=mode,
         interval_s=args.interval,
+        require_raw=not args.allow_non_raw,
+        raw_confirmed_on_camera=args.raw_confirmed,
         policy=DEFAULT_POLICY,
         trace=recorder,
         intervention_handler=handler,
@@ -121,6 +133,7 @@ def main(argv: list[str] | None = None) -> int:
     print("---------------")
     print(f"state        : {summary.final_state.value}")
     print(f"provenance   : {'simulated' if summary.simulated else 'hardware'}")
+    print(f"RAW check    : {(summary.raw_validation or {}).get('status', 'N/A')}")
     print(f"frames       : {summary.finalized}/{summary.target_frames} "
           f"(ACK={summary.acknowledged}, FAILED={summary.failed}, AMBIGUOUS={summary.ambiguous})")
     print(f"retries      : {summary.total_retries}")

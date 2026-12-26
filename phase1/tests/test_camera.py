@@ -85,13 +85,44 @@ class CameraClassificationTests(unittest.TestCase):
         missing = CameraSnapshot(camera_status=None, available_apis=frozenset({"actTakePicture"}))
         self.assertTrue(missing.is_contradictory)
 
-        # Critical storage status
+        # Critical storage status must override IDLE + actTakePicture readiness
         no_card = CameraSnapshot(
             camera_status="IDLE",
             available_apis=frozenset({"actTakePicture"}),
             storage_status="No Media",
         )
         self.assertIsNotNone(no_card.critical_intervention_reason)
+        self.assertFalse(no_card.is_ready_for_capture)
+
+    def test_sony_event_storage_information_detects_no_media_and_full_card(self) -> None:
+        """Audit finding 3: real Sony getEvent storageInformation shapes must trigger critical storage."""
+        for storage_obj in (
+            {"type": "storageInformation", "storageID": "No Media", "recordTarget": False, "numberOfRecordableImages": 0},
+            {"type": "storageInformation", "storageID": "Memory Card 1", "recordTarget": True, "numberOfRecordableImages": 0},
+        ):
+            responses = [
+                _rpc(
+                    "getEvent",
+                    payload={
+                        "result": [
+                            {"type": "cameraStatus", "cameraStatus": "IDLE"},
+                            {"type": "availableApiList", "names": ["actTakePicture", "getEvent"]},
+                            storage_obj,
+                        ]
+                    },
+                )
+            ]
+
+            class _StubRpc:
+                is_simulated = True
+
+                def call(self, method, params=None, *, version="1.0", timeout=10.0):
+                    return responses.pop(0)
+
+            link = SonyCameraLink("http://127.0.0.1:10000/sony/camera", client_factory=lambda _ep: _StubRpc())
+            snap = link.read_snapshot()
+            self.assertIsNotNone(snap.critical_intervention_reason, f"storage_obj={storage_obj}")
+            self.assertFalse(snap.is_ready_for_capture, f"storage_obj={storage_obj}")
 
     def test_identity_matching(self) -> None:
         a = CameraIdentity(endpoint="http://192.168.122.1:8080/sony/camera", application_name="Smart Remote Control", model_name="ILCE-7M2")

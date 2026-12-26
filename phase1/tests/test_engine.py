@@ -366,6 +366,30 @@ class CaptureEngineTests(unittest.TestCase):
         self.assertEqual(res.engine_state, EngineState.UNKNOWN)
         self.assertTrue(res.needs_recovery)
 
+    def test_critical_storage_overrides_idle_readiness_and_waiting_ready(self) -> None:
+        """Audit finding 3: IDLE + actTakePicture with critical storage must never be treated as ready."""
+        clock = FakeClock(0.0)
+        cam = SimulatedCameraLink(clock)
+        cam.storage_status = "Memory Full"
+        engine = CaptureEngine(cam, clock=clock)
+
+        ok, snap = engine.verify_readiness()
+        self.assertFalse(ok)
+        self.assertIsNotNone(snap.critical_intervention_reason)
+        self.assertEqual(engine.state, EngineState.UNKNOWN)
+
+        # Now start normal, fire frame 1, and card becomes full during WAITING_READY
+        cam.storage_status = "Normal"
+        ok, _ = engine.verify_readiness()
+        self.assertTrue(ok)
+        cam.snapshot_script.append(ready_snapshot(storage_status="Full"))
+
+        frame = LogicalFrame("F0001", 1, now=clock.now)
+        res = engine.execute_capture(frame)
+        self.assertEqual(frame.state, FrameState.ACKNOWLEDGED)
+        self.assertEqual(res.engine_state, EngineState.UNKNOWN)
+        self.assertIsNotNone(res.critical_intervention)
+
 
 if __name__ == "__main__":
     unittest.main()

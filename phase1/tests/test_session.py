@@ -301,6 +301,36 @@ class CaptureSessionIntegrationTests(unittest.TestCase):
         self.assertGreater(summary.missed_slots, 0)
         self.assertGreater(summary.late_dispatches, 0)
 
+    def test_mid_session_critical_storage_during_waiting_ready_suspends_without_retries(self) -> None:
+        """Audit finding 3: card filling up mid-session while camera is IDLE must suspend immediately."""
+        clock = FakeClock(0.0)
+        cam = SimulatedCameraLink(clock)
+        cam.snapshot_script.append(ready_snapshot(storage_status="Normal"))  # init
+        cam.snapshot_script.append(ready_snapshot(storage_status="Full"))    # WAITING_READY after F0001
+
+        seen: list[InterventionRequest] = []
+
+        def _handler(req: InterventionRequest) -> UserDecision:
+            seen.append(req)
+            cam.storage_status = "Normal"
+            return UserDecision.RECONNECT
+
+        session = CaptureSession(
+            cam,
+            target_frames=2,
+            mode=SchedulerMode.INTERVAL,
+            interval_s=5.0,
+            clock=clock,
+            intervention_handler=_handler,
+        )
+        summary = session.run()
+
+        self.assertEqual(summary.final_state, SessionState.COMPLETED)
+        self.assertEqual(len(seen), 1)
+        self.assertTrue(seen[0].critical)
+        self.assertEqual(summary.acknowledged, 2)
+        self.assertEqual(summary.recovery_attempts, 1)  # only the user-authorized reconnect attempt
+
 
 if __name__ == "__main__":
     unittest.main()

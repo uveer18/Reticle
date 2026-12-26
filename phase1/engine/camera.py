@@ -64,6 +64,7 @@ NON_RETRYABLE_REJECTION_CODES: frozenset[int] = frozenset({
 CRITICAL_STORAGE_STATUSES: frozenset[str] = frozenset({
     "No Media",
     "NoMedia",
+    "No Recordable Media",
     "Full",
     "Memory Full",
     "Error",
@@ -168,10 +169,11 @@ class CameraSnapshot:
 
     @property
     def is_ready_for_capture(self) -> bool:
-        """Req 1.1.3: camera is IDLE and actTakePicture is currently available."""
+        """Req 1.1.3 & 1.3.9: camera IDLE, actTakePicture available, and no critical fault."""
         return (
             self.ok
             and not self.is_contradictory
+            and self.critical_intervention_reason is None
             and self.camera_status == "IDLE"
             and "actTakePicture" in self.available_apis
         )
@@ -274,15 +276,44 @@ class CameraLink(Protocol):
     def await_picture(self, *, timeout: float = 60.0) -> ShutterResponse: ...
 
 
+def _classify_storage_slot(slot: dict[str, Any]) -> str | None:
+    status = slot.get("status")
+    if status is not None:
+        return str(status)
+    storage_id = slot.get("storageID")
+    if isinstance(storage_id, str) and storage_id.strip().lower() in ("no media", "nomedia"):
+        return "No Media"
+    record_target = slot.get("recordTarget")
+    if record_target is False:
+        return "No Recordable Media"
+    rec_images = slot.get("numberOfRecordableImages")
+    if isinstance(rec_images, int) and rec_images == 0:
+        return "Full"
+    if storage_id is not None:
+        return "Normal"
+    return None
+
+
 def _extract_storage_status(events_map: dict[str, dict[str, Any]]) -> str | None:
     storage_obj = events_map.get("storageInformation")
     if not isinstance(storage_obj, dict):
         return None
     slots = storage_obj.get("storageInformation")
-    if isinstance(slots, list) and slots and isinstance(slots[0], dict):
-        val = slots[0].get("status")
-        return str(val) if val is not None else None
-    return None
+    if isinstance(slots, list) and slots:
+        slot_statuses = [
+            _classify_storage_slot(slot)
+            for slot in slots
+            if isinstance(slot, dict)
+        ]
+        # Prefer any healthy recordable slot when multiple slots exist; otherwise report critical.
+        for s in slot_statuses:
+            if s is not None and s not in CRITICAL_STORAGE_STATUSES:
+                return s
+        for s in slot_statuses:
+            if s is not None:
+                return s
+        return None
+    return _classify_storage_slot(storage_obj)
 
 
 def _extract_shutter_speed(events_map: dict[str, dict[str, Any]]) -> str | None:

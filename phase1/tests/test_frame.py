@@ -4,11 +4,10 @@ from __future__ import annotations
 
 import unittest
 
-from tests.support import FakeClock
-
-from engine.frame import FrameAllocator, FrameBudgetExhausted, LogicalFrame
-from engine.policy import Policy
-from engine.state import FrameState, IllegalTransition, MemoryTrace
+from phase1.engine.frame import FrameAllocator, FrameBudgetExhausted, LogicalFrame
+from phase1.engine.policy import Policy
+from phase1.engine.state import FrameState, IllegalTransition, MemoryTrace
+from phase1.tests.support import FakeClock
 
 
 class LogicalFrameTests(unittest.TestCase):

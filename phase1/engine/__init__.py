@@ -12,7 +12,7 @@ Module responsibilities (requirement NFR 6, separation of concerns):
 * ``recovery``  - bounded automatic recovery and user intervention
 * ``session``   - orchestration, termination and the final summary
 
-Requires ``phase0`` on ``sys.path`` (``reticle0`` is reused for transport).
+Reuses ``phase0.reticle0`` for transport, discovery, and JSONL recording.
 """
 
 __version__ = "1.0.0"

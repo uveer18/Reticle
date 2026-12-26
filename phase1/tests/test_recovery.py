@@ -5,13 +5,12 @@ from __future__ import annotations
 import threading
 import unittest
 
-from tests.support import FakeClock, SimulatedCameraLink
-
-from engine.camera import CameraIdentity, EndpointCandidate
-from engine.engine import CaptureEngine
-from engine.policy import Policy
-from engine.recovery import RecoveryManager, RecoveryOutcome, UserDecision
-from engine.state import EngineState, MemoryTrace, RecoveryState
+from phase1.engine.camera import CameraIdentity, EndpointCandidate
+from phase1.engine.engine import CaptureEngine
+from phase1.engine.policy import Policy
+from phase1.engine.recovery import RecoveryManager, RecoveryOutcome, UserDecision
+from phase1.engine.state import EngineState, MemoryTrace, RecoveryState
+from phase1.tests.support import FakeClock, SimulatedCameraLink
 
 
 class RecoveryManagerTests(unittest.TestCase):

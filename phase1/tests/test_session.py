@@ -4,14 +4,13 @@ from __future__ import annotations
 
 import unittest
 
-from tests.support import FakeClock, SimulatedCameraLink, busy_snapshot, disconnected_snapshot
-
-from engine.camera import ShutterCallOutcome, ShutterResponse
-from engine.policy import Policy
-from engine.recovery import UserDecision
-from engine.scheduler import SchedulerMode
-from engine.session import CaptureSession, InterventionRequest
-from engine.state import EngineState, FrameState, MemoryTrace, RecoveryState, SchedulerState, SessionState
+from phase1.engine.camera import ShutterCallOutcome, ShutterResponse
+from phase1.engine.policy import Policy
+from phase1.engine.recovery import UserDecision
+from phase1.engine.scheduler import SchedulerMode
+from phase1.engine.session import CaptureSession, InterventionRequest
+from phase1.engine.state import EngineState, FrameState, MemoryTrace, RecoveryState, SchedulerState, SessionState
+from phase1.tests.support import FakeClock, SimulatedCameraLink, busy_snapshot, disconnected_snapshot, ready_snapshot
 
 
 class CaptureSessionIntegrationTests(unittest.TestCase):
@@ -139,7 +138,6 @@ class CaptureSessionIntegrationTests(unittest.TestCase):
         # Reset cleanly with explicit script
         clock = FakeClock(0.0)
         cam = SimulatedCameraLink(clock)
-        from tests.support import ready_snapshot
 
         cam.snapshot_script.append(ready_snapshot())       # init
         cam.snapshot_script.append(disconnected_snapshot())  # WAITING_READY after F0001 ACK

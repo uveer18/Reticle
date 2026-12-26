@@ -12,16 +12,14 @@ import unittest
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 
-from tests.support import FakeClock, SimulatedCameraLink
-
-from reticle0 import sim as phase0_sim
-from reticle0.recorder import Recorder
-
-from engine.camera import ShutterCallOutcome, ShutterResponse, SonyCameraLink
-from engine.policy import Policy
-from engine.scheduler import SchedulerMode
-from engine.session import CaptureSession
-from engine.state import FrameState, MemoryTrace, SessionState
+from phase0.reticle0 import sim as phase0_sim
+from phase0.reticle0.recorder import Recorder
+from phase1.engine.camera import ShutterCallOutcome, ShutterResponse, SonyCameraLink
+from phase1.engine.policy import Policy
+from phase1.engine.scheduler import SchedulerMode
+from phase1.engine.session import CaptureSession
+from phase1.engine.state import FrameState, MemoryTrace, SessionState
+from phase1.tests.support import FakeClock, SimulatedCameraLink
 
 
 class EnduranceTests(unittest.TestCase):

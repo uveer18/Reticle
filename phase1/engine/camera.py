@@ -2,8 +2,9 @@
 
 This is the ONLY module in ``phase1`` that knows Sony wire method names,
 JSON-RPC error codes, SSDP discovery, or UPnP descriptor parsing. It reuses
-``reticle0`` (Phase 0) for transport, discovery, and event flattening, and
-exposes an intent-level ``CameraLink`` interface to the Phase 1 state machines.
+``phase0.reticle0`` (Phase 0) for transport, discovery, and event flattening,
+and exposes an intent-level ``CameraLink`` interface to the Phase 1 state
+machines.
 """
 
 from __future__ import annotations
@@ -14,17 +15,17 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Protocol
 
-# Ensure Phase 0's reticle0 package is importable without duplicating transport code.
-_PHASE0 = Path(__file__).resolve().parents[2] / "phase0"
-if str(_PHASE0) not in sys.path:
-    sys.path.insert(0, str(_PHASE0))
+# Ensure the repository root is importable when invoked from inside phase1/.
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
 
-from reticle0 import descriptor as _descriptor  # noqa: E402
-from reticle0 import events as _events  # noqa: E402
-from reticle0 import ssdp as _ssdp  # noqa: E402
-from reticle0.recorder import Recorder  # noqa: E402
-from reticle0.rpc import RpcClient, RpcResult  # noqa: E402
-from reticle0.sony import (  # noqa: E402
+from phase0.reticle0 import descriptor as _descriptor  # noqa: E402
+from phase0.reticle0 import events as _events  # noqa: E402
+from phase0.reticle0 import ssdp as _ssdp  # noqa: E402
+from phase0.reticle0.recorder import Recorder  # noqa: E402
+from phase0.reticle0.rpc import RpcClient, RpcResult  # noqa: E402
+from phase0.reticle0.sony import (  # noqa: E402
     ERR_CAMERA_NOT_READY,
     ERR_STILL_CAPTURING,
     SonyCamera,
@@ -294,7 +295,7 @@ def _extract_shutter_speed(events_map: dict[str, dict[str, Any]]) -> str | None:
 
 
 class SonyCameraLink:
-    """Production ``CameraLink`` backed by Phase 0's ``reticle0``."""
+    """Production ``CameraLink`` backed by ``phase0.reticle0``."""
 
     def __init__(
         self,

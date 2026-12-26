@@ -18,7 +18,7 @@ from typing import Any, Callable, Generic, Mapping, Protocol, TypeVar
 
 
 class Trace(Protocol):
-    """Anything with ``event(kind, **fields)``; ``reticle0.recorder.Recorder`` qualifies."""
+    """Anything with ``event(kind, **fields)``; ``phase0.reticle0.recorder.Recorder`` qualifies."""
 
     def event(self, kind: str, **fields: Any) -> None: ...
 

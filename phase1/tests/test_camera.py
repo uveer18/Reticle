@@ -4,17 +4,15 @@ from __future__ import annotations
 
 import unittest
 
-from tests.support import FakeClock, SimulatedCameraLink
-
-from reticle0.rpc import RpcResult
-
-from engine.camera import (
+from phase0.reticle0.rpc import RpcResult
+from phase1.engine.camera import (
     CameraIdentity,
     CameraSnapshot,
     ShutterCallOutcome,
     SonyCameraLink,
     classify_shutter_rpc,
 )
+from phase1.tests.support import FakeClock, SimulatedCameraLink
 
 
 def _rpc(

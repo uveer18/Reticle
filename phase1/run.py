@@ -15,22 +15,18 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
-PHASE1 = Path(__file__).resolve().parent
-REPO = PHASE1.parent
-PHASE0 = REPO / "phase0"
-for p in (PHASE1, PHASE0):
-    if str(p) not in sys.path:
-        sys.path.insert(0, str(p))
+REPO = Path(__file__).resolve().parents[1]
+if str(REPO) not in sys.path:
+    sys.path.insert(0, str(REPO))
 
-from reticle0.recorder import Recorder  # noqa: E402
-
-from engine import __version__  # noqa: E402
-from engine.camera import SonyCameraLink  # noqa: E402
-from engine.policy import DEFAULT_POLICY, MAX_SESSION_FRAMES  # noqa: E402
-from engine.recovery import UserDecision  # noqa: E402
-from engine.scheduler import SchedulerMode  # noqa: E402
-from engine.session import CaptureSession, InterventionRequest  # noqa: E402
-from engine.state import SessionState  # noqa: E402
+from phase0.reticle0.recorder import Recorder  # noqa: E402
+from phase1.engine import __version__  # noqa: E402
+from phase1.engine.camera import SonyCameraLink  # noqa: E402
+from phase1.engine.policy import DEFAULT_POLICY, MAX_SESSION_FRAMES  # noqa: E402
+from phase1.engine.recovery import UserDecision  # noqa: E402
+from phase1.engine.scheduler import SchedulerMode  # noqa: E402
+from phase1.engine.session import CaptureSession, InterventionRequest  # noqa: E402
+from phase1.engine.state import SessionState  # noqa: E402
 
 
 def _artifact_dir(tag: str) -> Path:

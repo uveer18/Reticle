@@ -5,7 +5,12 @@ from __future__ import annotations
 import threading
 import unittest
 
-from tests.support import (
+from phase1.engine.camera import CameraSnapshot, ShutterCallOutcome, ShutterResponse
+from phase1.engine.engine import ActiveTransactionError, CaptureEngine
+from phase1.engine.frame import LogicalFrame
+from phase1.engine.policy import Policy
+from phase1.engine.state import EngineState, FrameState, MemoryTrace
+from phase1.tests.support import (
     DEFAULT_AVAILABLE_APIS,
     FakeClock,
     SimulatedCameraLink,
@@ -13,12 +18,6 @@ from tests.support import (
     disconnected_snapshot,
     ready_snapshot,
 )
-
-from engine.camera import CameraSnapshot, ShutterCallOutcome, ShutterResponse
-from engine.engine import ActiveTransactionError, CaptureEngine
-from engine.frame import LogicalFrame
-from engine.policy import Policy
-from engine.state import EngineState, FrameState, MemoryTrace
 
 
 class CaptureEngineTests(unittest.TestCase):

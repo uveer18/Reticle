@@ -4,11 +4,10 @@ from __future__ import annotations
 
 import unittest
 
-from tests.support import FakeClock
-
-from engine.policy import Policy
-from engine.scheduler import CaptureScheduler, SchedulerMode
-from engine.state import MemoryTrace, SchedulerState
+from phase1.engine.policy import Policy
+from phase1.engine.scheduler import CaptureScheduler, SchedulerMode
+from phase1.engine.state import MemoryTrace, SchedulerState
+from phase1.tests.support import FakeClock
 
 
 class CaptureSchedulerTests(unittest.TestCase):

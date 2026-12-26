@@ -5,10 +5,8 @@ from __future__ import annotations
 import threading
 import unittest
 
-from tests.support import FakeClock
-
-from engine.clock import MonotonicClock
-from engine.policy import (
+from phase1.engine.clock import MonotonicClock
+from phase1.engine.policy import (
     DEFAULT_POLICY,
     IMMEDIATE_QUEUE_LIMIT,
     MAX_FRAME_REQUESTS,
@@ -19,7 +17,7 @@ from engine.policy import (
     RECOVERY_WINDOW_S,
     Policy,
 )
-from engine.state import (
+from phase1.engine.state import (
     ENGINE_TRANSITIONS,
     FRAME_TRANSITIONS,
     RECOVERY_TRANSITIONS,
@@ -34,6 +32,7 @@ from engine.state import (
     SessionState,
     StateMachine,
 )
+from phase1.tests.support import FakeClock
 
 
 class StateMachineTests(unittest.TestCase):

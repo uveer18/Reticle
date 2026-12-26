@@ -8,13 +8,11 @@ from collections import deque
 from pathlib import Path
 from typing import Any, Callable
 
-PHASE1 = Path(__file__).resolve().parents[1]
-PHASE0 = PHASE1.parent / "phase0"
-for p in (PHASE1, PHASE0):
-    if str(p) not in sys.path:
-        sys.path.insert(0, str(p))
+REPO = Path(__file__).resolve().parents[2]
+if str(REPO) not in sys.path:
+    sys.path.insert(0, str(REPO))
 
-from engine.camera import (  # noqa: E402
+from phase1.engine.camera import (  # noqa: E402
     CameraIdentity,
     CameraSnapshot,
     EndpointCandidate,

@@ -1,0 +1,457 @@
+"""Sony Camera Remote API boundary for Reticle Phase 1.
+
+This is the ONLY module in ``phase1`` that knows Sony wire method names,
+JSON-RPC error codes, SSDP discovery, or UPnP descriptor parsing. It reuses
+``reticle0`` (Phase 0) for transport, discovery, and event flattening, and
+exposes an intent-level ``CameraLink`` interface to the Phase 1 state machines.
+"""
+
+from __future__ import annotations
+
+import enum
+import sys
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable, Protocol
+
+# Ensure Phase 0's reticle0 package is importable without duplicating transport code.
+_PHASE0 = Path(__file__).resolve().parents[2] / "phase0"
+if str(_PHASE0) not in sys.path:
+    sys.path.insert(0, str(_PHASE0))
+
+from reticle0 import descriptor as _descriptor  # noqa: E402
+from reticle0 import events as _events  # noqa: E402
+from reticle0 import ssdp as _ssdp  # noqa: E402
+from reticle0.recorder import Recorder  # noqa: E402
+from reticle0.rpc import RpcClient, RpcResult  # noqa: E402
+from reticle0.sony import (  # noqa: E402
+    ERR_CAMERA_NOT_READY,
+    ERR_STILL_CAPTURING,
+    SonyCamera,
+    shutter_seconds,
+)
+
+# Definitive Sony JSON-RPC rejections where the shutter was NOT released and
+# retrying after re-establishing readiness via UNKNOWN is safe.
+# Code 51 is explicitly called out in diagram 06 ("Definitive rejection - e.g. retryable 51").
+RETRYABLE_REJECTION_CODES: frozenset[int] = frozenset({
+    7,                    # Illegal State
+    51,                   # Retryable rejection (spec diagram 06)
+    40400,                # Shooting fail
+    ERR_CAMERA_NOT_READY, # 40401 Camera Not Ready
+})
+
+# Definitive rejections that cannot succeed on retry (configuration/protocol errors).
+NON_RETRYABLE_REJECTION_CODES: frozenset[int] = frozenset({
+    3,    # Illegal Argument
+    4,    # Illegal Data Format
+    5,    # Illegal Request
+    6,    # Illegal Response
+    8,    # Illegal Type
+    9,    # Index Out Of Bounds
+    10,   # No Such Element
+    11,   # No Such Field
+    12,   # No Such Method
+    13,   # Null Pointer
+    14,   # Unsupported Version
+    15,   # Unsupported Operation
+    401,  # Unauthorized
+    403,  # Forbidden
+})
+
+# Storage statuses indicating physical user intervention is required.
+CRITICAL_STORAGE_STATUSES: frozenset[str] = frozenset({
+    "No Media",
+    "NoMedia",
+    "Full",
+    "Memory Full",
+    "Error",
+    "Locked",
+    "ReadOnly",
+})
+
+
+class ShutterCallOutcome(enum.Enum):
+    """Protocol-agnostic classification of an actTakePicture / awaitTakePicture call."""
+
+    ACKNOWLEDGED = "ACKNOWLEDGED"
+    STILL_CAPTURING = "STILL_CAPTURING"
+    DEFINITIVE_RETRYABLE = "DEFINITIVE_RETRYABLE"
+    DEFINITIVE_NON_RETRYABLE = "DEFINITIVE_NON_RETRYABLE"
+    AMBIGUOUS = "AMBIGUOUS"
+
+
+@dataclass(frozen=True)
+class CameraIdentity:
+    """Identity attributes verified at session init and after recovery (req 1.3.10)."""
+
+    endpoint: str
+    application_name: str | None = None
+    api_version: str | None = None
+    model_name: str | None = None
+    friendly_name: str | None = None
+    descriptor_location: str | None = None
+
+    def matches(self, other: CameraIdentity) -> bool:
+        """True if ``other`` represents the same camera identity as ``self``.
+
+        Endpoint IP/port may change after rediscovery, so identity matching
+        compares model/friendly/application metadata whenever present on both.
+        """
+        compared = 0
+        for attr in ("application_name", "model_name", "friendly_name"):
+            a = getattr(self, attr)
+            b = getattr(other, attr)
+            if a is not None and b is not None:
+                compared += 1
+                if a != b:
+                    return False
+        if compared > 0:
+            return True
+        return self.endpoint == other.endpoint
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "endpoint": self.endpoint,
+            "application_name": self.application_name,
+            "api_version": self.api_version,
+            "model_name": self.model_name,
+            "friendly_name": self.friendly_name,
+            "descriptor_location": self.descriptor_location,
+        }
+
+
+@dataclass(frozen=True)
+class EndpointCandidate:
+    """One camera endpoint discovered via SSDP + UPnP descriptor."""
+
+    endpoint: str
+    model_name: str | None = None
+    friendly_name: str | None = None
+    location: str | None = None
+
+
+@dataclass(frozen=True)
+class CameraSnapshot:
+    """Point-in-time camera readiness snapshot from ``getEvent(polling=False)``."""
+
+    camera_status: str | None
+    available_apis: frozenset[str] = field(default_factory=frozenset)
+    shoot_mode: str | None = None
+    storage_status: str | None = None
+    shutter_speed: str | None = None
+    exposure_s: float | None = None
+    transport_error: str | None = None
+    error_code: int | None = None
+    error_message: str | None = None
+    latency_ms: float = 0.0
+
+    @property
+    def ok(self) -> bool:
+        return self.transport_error is None and self.error_code is None
+
+    @property
+    def is_ambiguous(self) -> bool:
+        return self.transport_error is not None
+
+    @property
+    def is_contradictory(self) -> bool:
+        """Detect contradictory or incomplete camera-state reports (req 1.1.8)."""
+        if not self.ok:
+            return False
+        if not self.camera_status:
+            return True
+        if self.camera_status in ("StillCapturing", "StillSaving") and "actTakePicture" in self.available_apis:
+            return True
+        return False
+
+    @property
+    def is_ready_for_capture(self) -> bool:
+        """Req 1.1.3: camera is IDLE and actTakePicture is currently available."""
+        return (
+            self.ok
+            and not self.is_contradictory
+            and self.camera_status == "IDLE"
+            and "actTakePicture" in self.available_apis
+        )
+
+    @property
+    def critical_intervention_reason(self) -> str | None:
+        """Return a reason string if physical user intervention is required."""
+        if not self.ok:
+            return None
+        if self.storage_status and self.storage_status in CRITICAL_STORAGE_STATUSES:
+            return f"storage requires intervention: {self.storage_status}"
+        return None
+
+
+@dataclass(frozen=True)
+class ShutterResponse:
+    """Normalized outcome of ``actTakePicture`` or ``awaitTakePicture``."""
+
+    outcome: ShutterCallOutcome
+    postview_urls: tuple[str, ...] = ()
+    error_code: int | None = None
+    error_message: str | None = None
+    transport_error: str | None = None
+    timed_out: bool = False
+    latency_ms: float = 0.0
+
+
+def classify_shutter_rpc(result: RpcResult, *, postview_urls: list[str] | None = None) -> ShutterResponse:
+    """Map a raw Sony ``RpcResult`` to a ``ShutterResponse``."""
+    urls = tuple(postview_urls or ())
+    if result.ok:
+        return ShutterResponse(
+            outcome=ShutterCallOutcome.ACKNOWLEDGED,
+            postview_urls=urls,
+            latency_ms=result.latency_ms,
+        )
+    if result.is_ambiguous:
+        return ShutterResponse(
+            outcome=ShutterCallOutcome.AMBIGUOUS,
+            transport_error=result.transport_error,
+            timed_out=result.timed_out,
+            error_message=result.error_message,
+            latency_ms=result.latency_ms,
+        )
+    code = result.error_code
+    if code == ERR_STILL_CAPTURING:
+        return ShutterResponse(
+            outcome=ShutterCallOutcome.STILL_CAPTURING,
+            error_code=code,
+            error_message=result.error_message,
+            latency_ms=result.latency_ms,
+        )
+    if code in RETRYABLE_REJECTION_CODES:
+        return ShutterResponse(
+            outcome=ShutterCallOutcome.DEFINITIVE_RETRYABLE,
+            error_code=code,
+            error_message=result.error_message,
+            latency_ms=result.latency_ms,
+        )
+    if code in NON_RETRYABLE_REJECTION_CODES:
+        return ShutterResponse(
+            outcome=ShutterCallOutcome.DEFINITIVE_NON_RETRYABLE,
+            error_code=code,
+            error_message=result.error_message,
+            latency_ms=result.latency_ms,
+        )
+    # Unknown/generic error codes (e.g. 1 Any, 2 Timeout, HTTP 5xx without JSON-RPC
+    # error) cannot prove the shutter did not fire -> conservative AMBIGUOUS.
+    return ShutterResponse(
+        outcome=ShutterCallOutcome.AMBIGUOUS,
+        error_code=code,
+        error_message=result.error_message or f"unclassified error (http={result.http_status})",
+        latency_ms=result.latency_ms,
+    )
+
+
+class CameraLink(Protocol):
+    """Protocol consumed by Phase 1 engine, recovery manager, and session."""
+
+    @property
+    def endpoint(self) -> str: ...
+
+    @property
+    def is_simulated(self) -> bool: ...
+
+    def connect(self, endpoint: str) -> None: ...
+
+    def discover(self) -> list[EndpointCandidate]: ...
+
+    def verify_identity(self) -> tuple[CameraIdentity | None, str | None]: ...
+
+    def ensure_rec_mode(self) -> tuple[bool, str]: ...
+
+    def read_snapshot(self, *, timeout: float = 10.0) -> CameraSnapshot: ...
+
+    def read_shutter_speed(self) -> tuple[str | None, float | None]: ...
+
+    def take_picture(self, *, timeout: float = 40.0) -> ShutterResponse: ...
+
+    def await_picture(self, *, timeout: float = 60.0) -> ShutterResponse: ...
+
+
+def _extract_storage_status(events_map: dict[str, dict[str, Any]]) -> str | None:
+    storage_obj = events_map.get("storageInformation")
+    if not isinstance(storage_obj, dict):
+        return None
+    slots = storage_obj.get("storageInformation")
+    if isinstance(slots, list) and slots and isinstance(slots[0], dict):
+        val = slots[0].get("status")
+        return str(val) if val is not None else None
+    return None
+
+
+def _extract_shutter_speed(events_map: dict[str, dict[str, Any]]) -> str | None:
+    obj = events_map.get("shutterSpeed")
+    if isinstance(obj, dict):
+        val = obj.get("currentShutterSpeed")
+        if val is not None:
+            return str(val)
+    return None
+
+
+class SonyCameraLink:
+    """Production ``CameraLink`` backed by Phase 0's ``reticle0``."""
+
+    def __init__(
+        self,
+        endpoint: str = "",
+        *,
+        recorder: Recorder | None = None,
+        client_factory: Callable[[str], RpcClient] | None = None,
+        discover_fn: Callable[[], list[EndpointCandidate]] | None = None,
+        descriptor_info: EndpointCandidate | None = None,
+    ) -> None:
+        self._recorder = recorder
+        self._client_factory = client_factory
+        self._discover_fn = discover_fn
+        self._descriptor_info = descriptor_info
+        self._endpoint = endpoint
+        self._camera: SonyCamera | None = None
+        if endpoint:
+            self.connect(endpoint)
+
+    @property
+    def endpoint(self) -> str:
+        return self._endpoint
+
+    @property
+    def is_simulated(self) -> bool:
+        if self._camera is not None:
+            return self._camera.is_simulated
+        ep = self._endpoint.lower()
+        return "127.0.0.1" in ep or "localhost" in ep or "::1" in ep
+
+    def _require_camera(self) -> SonyCamera:
+        if self._camera is None:
+            raise RuntimeError("CameraLink is not connected to an endpoint")
+        return self._camera
+
+    def connect(self, endpoint: str) -> None:
+        if not endpoint:
+            raise ValueError("endpoint must be non-empty")
+        self._endpoint = endpoint
+        client = self._client_factory(endpoint) if self._client_factory else None
+        self._camera = SonyCamera(endpoint, recorder=self._recorder, client=client)
+
+    def discover(self) -> list[EndpointCandidate]:
+        if self._discover_fn is not None:
+            return list(self._discover_fn())
+        candidates: list[EndpointCandidate] = []
+        seen: set[str] = set()
+        for item in _ssdp.discover_all_interfaces():
+            try:
+                desc = _descriptor.fetch_device_description(item.location)
+            except Exception:  # noqa: BLE001
+                continue
+            ep = desc.camera_endpoint
+            if ep and ep not in seen:
+                seen.add(ep)
+                candidates.append(
+                    EndpointCandidate(
+                        endpoint=ep,
+                        model_name=desc.model_name,
+                        friendly_name=desc.friendly_name,
+                        location=desc.location,
+                    )
+                )
+        return candidates
+
+    def verify_identity(self) -> tuple[CameraIdentity | None, str | None]:
+        camera = self._require_camera()
+        app = camera.get_application_info()
+        if not app.ok:
+            return None, f"getApplicationInfo failed: {app.error_message}"
+        values = app.result if isinstance(app.result, list) else []
+        app_name = str(values[0]) if len(values) > 0 else None
+        api_ver = str(values[1]) if len(values) > 1 else None
+        camera.load_capabilities()
+        info = self._descriptor_info
+        identity = CameraIdentity(
+            endpoint=self._endpoint,
+            application_name=app_name,
+            api_version=api_ver,
+            model_name=info.model_name if info else None,
+            friendly_name=info.friendly_name if info else None,
+            descriptor_location=info.location if info else None,
+        )
+        return identity, None
+
+    def ensure_rec_mode(self) -> tuple[bool, str]:
+        camera = self._require_camera()
+        snap = self.read_snapshot()
+        if not snap.ok:
+            return False, f"snapshot failed before rec-mode check: {snap.error_message or snap.transport_error}"
+        if snap.camera_status == "IDLE":
+            return True, "camera already IDLE"
+        if snap.camera_status != "NotReady":
+            return False, f"unexpected camera status {snap.camera_status!r} before rec-mode"
+        if "startRecMode" not in snap.available_apis and not camera.capabilities.is_available("startRecMode"):
+            return False, "camera is NotReady and startRecMode is not available"
+        res = camera.start_rec_mode()
+        if not res.ok:
+            return False, f"startRecMode failed: {res.error_message}"
+        return True, "startRecMode issued"
+
+    def read_snapshot(self, *, timeout: float = 10.0) -> CameraSnapshot:
+        camera = self._require_camera()
+        res = camera.get_event(polling=False, timeout=timeout)
+        if not res.ok:
+            return CameraSnapshot(
+                camera_status=None,
+                transport_error=res.transport_error,
+                error_code=res.error_code,
+                error_message=res.error_message,
+                latency_ms=res.latency_ms,
+            )
+        events_map = _events.flatten(res.result)
+        status_val = (events_map.get("cameraStatus") or {}).get("cameraStatus")
+        camera_status = str(status_val) if status_val is not None else None
+
+        api_names = (events_map.get("availableApiList") or {}).get("names")
+        if isinstance(api_names, list):
+            available = frozenset(str(name) for name in api_names)
+        else:
+            available = frozenset(camera.capabilities.available)
+
+        shoot_mode_val = (events_map.get("shootMode") or {}).get("currentShootMode")
+        shoot_mode = str(shoot_mode_val) if shoot_mode_val is not None else None
+        storage_status = _extract_storage_status(events_map)
+        shutter_str = _extract_shutter_speed(events_map)
+        exp_s = shutter_seconds(shutter_str) if shutter_str is not None else None
+
+        return CameraSnapshot(
+            camera_status=camera_status,
+            available_apis=available,
+            shoot_mode=shoot_mode,
+            storage_status=storage_status,
+            shutter_speed=shutter_str,
+            exposure_s=exp_s,
+            latency_ms=res.latency_ms,
+        )
+
+    def read_shutter_speed(self) -> tuple[str | None, float | None]:
+        camera = self._require_camera()
+        res = camera.get_shutter_speed()
+        if not res.ok:
+            return None, None
+        values = camera.flat_list(res)
+        if not values:
+            return None, None
+        shutter_str = str(values[0])
+        return shutter_str, shutter_seconds(shutter_str)
+
+    def take_picture(self, *, timeout: float = 40.0) -> ShutterResponse:
+        camera = self._require_camera()
+        res = camera.take_picture(timeout=timeout)
+        urls = camera.postview_urls(res) if res.ok else []
+        return classify_shutter_rpc(res, postview_urls=urls)
+
+    def await_picture(self, *, timeout: float = 60.0) -> ShutterResponse:
+        camera = self._require_camera()
+        res = camera.await_picture(timeout=timeout)
+        urls = camera.postview_urls(res) if res.ok else []
+        return classify_shutter_rpc(res, postview_urls=urls)

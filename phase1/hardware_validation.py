@@ -237,8 +237,13 @@ def test_00_ssdp_pair(ctx: ValidationContext) -> CheckResult:
     if snap.ok and snap.camera_status == "NotReady":
         ok_rec, msg_rec = link.ensure_rec_mode()
         print(f"  ensure_rec_mode: {ok_rec} ({msg_rec})")
-        time.sleep(0.5)
-        snap = link.read_snapshot()
+        if ok_rec:
+            settle_deadline = time.monotonic() + DEFAULT_POLICY.rec_mode_settle_timeout_s
+            while time.monotonic() < settle_deadline:
+                snap = link.read_snapshot()
+                if snap.is_ready_for_capture or snap.critical_intervention_reason or not snap.ok:
+                    break
+                time.sleep(min(DEFAULT_POLICY.rec_mode_settle_interval_s, max(0.0, settle_deadline - time.monotonic())))
 
     shutter_str, exp_s = link.read_shutter_speed()
     raw_probe = link.ensure_raw_capture(enforce=False)

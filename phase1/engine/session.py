@@ -319,9 +319,20 @@ class CaptureSession:
             rec_ok, rec_msg = self._camera.ensure_rec_mode()
             if not rec_ok:
                 return False, rec_msg, False
-            ok, snap = self.engine.verify_readiness(reason="readiness after startRecMode")
-            if snap.critical_intervention_reason:
-                return False, snap.critical_intervention_reason, True
+            settle_deadline = self._clock.now() + self._policy.rec_mode_settle_timeout_s
+            while not self._cancel_event.is_set():
+                ok, snap = self.engine.verify_readiness(reason="readiness after startRecMode")
+                if snap.critical_intervention_reason:
+                    return False, snap.critical_intervention_reason, True
+                if ok or not snap.ok:
+                    break
+                remaining = settle_deadline - self._clock.now()
+                if remaining <= 0:
+                    break
+                self._clock.sleep(
+                    min(self._policy.rec_mode_settle_interval_s, remaining),
+                    wake=self._cancel_event,
+                )
 
         if not ok:
             return (

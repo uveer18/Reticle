@@ -309,6 +309,72 @@ class RecoveryManagerTests(unittest.TestCase):
         self.assertEqual(res.outcome, RecoveryOutcome.AWAITING_USER)
         self.assertEqual(engine.state, EngineState.UNKNOWN)
 
+    def test_a7ii_start_rec_mode_settles_within_single_recovery_attempt(self) -> None:
+        """Recorded A7 II 09-wifi-drop-idle sequence: NotReady -> startRecMode -> IDLE(act=False) -> IDLE(act=True).
+
+        Settling must succeed inside the SAME recovery attempt (attempts == 1, no RECOVERING self-loop).
+        """
+        from phase1.engine.camera import CameraSnapshot
+        from phase1.tests.support import ready_snapshot
+
+        clock = FakeClock(0.0)
+        cam = SimulatedCameraLink(clock, snapshot_duration_s=0.05)
+        trace = MemoryTrace()
+        # Exact recorded sequence from 09-wifi-drop-idle-trace.jsonl:
+        cam.snapshot_script.append(
+            CameraSnapshot(camera_status="NotReady", available_apis=frozenset({"startRecMode", "getEvent"}))
+        )
+        cam.snapshot_script.append(
+            CameraSnapshot(camera_status="IDLE", available_apis=frozenset({"getEvent", "stopRecMode"}))  # nApi=29, act=False
+        )
+        cam.snapshot_script.append(
+            CameraSnapshot(camera_status="IDLE", available_apis=frozenset({"getEvent", "stopRecMode"}))  # still warming
+        )
+        cam.snapshot_script.append(ready_snapshot())  # nApi=68, act=True
+
+        engine = CaptureEngine(cam, clock=clock, trace=trace)
+        mgr = RecoveryManager(cam, engine, clock=clock, trace=trace)
+        res = mgr.recover("wifi reconnect", expected_identity=None, cached_endpoint=cam.endpoint)
+
+        self.assertEqual(res.outcome, RecoveryOutcome.RECOVERED)
+        self.assertEqual(res.attempts, 1)  # MUST NOT start a new recovery attempt
+        self.assertEqual(mgr.total_attempts, 1)
+        self.assertEqual(engine.state, EngineState.IDLE)
+        self.assertEqual(
+            [t[:2] for t in trace.transitions("recovery")],
+            [("INACTIVE", "RECOVERING"), ("RECOVERING", "INACTIVE")],
+        )
+
+    def test_start_rec_mode_settle_respects_60s_recovery_deadline(self) -> None:
+        """Post-startRecMode settling must remain strictly bounded by the 60s recovery window."""
+        from phase1.engine.camera import CameraSnapshot
+
+        clock = FakeClock(0.0)
+        cam = SimulatedCameraLink(clock, snapshot_duration_s=0.05)
+
+        # Simulate attempt 1 identity taking 59s so only 1s remains for startRecMode + settle
+        orig_verify = cam.verify_identity
+
+        def _slow_ident(*, timeout: float = 10.0):
+            clock.advance(59.0)
+            return orig_verify(timeout=timeout)
+
+        cam.verify_identity = _slow_ident  # type: ignore[method-assign]
+        cam.snapshot_script.append(
+            CameraSnapshot(camera_status="NotReady", available_apis=frozenset({"startRecMode", "getEvent"}))
+        )
+        # Camera stays warming (IDLE without actTakePicture) forever
+        cam.camera_status = "IDLE"
+        cam.available_apis = {"getEvent", "stopRecMode"}
+
+        engine = CaptureEngine(cam, clock=clock)
+        mgr = RecoveryManager(cam, engine, clock=clock)
+        res = mgr.recover("late reconnect", expected_identity=None, cached_endpoint=cam.endpoint)
+
+        self.assertEqual(res.outcome, RecoveryOutcome.AWAITING_USER)
+        self.assertEqual(res.attempts, 1)
+        self.assertLessEqual(res.elapsed_s, 60.0 + 1e-6)
+
 
 if __name__ == "__main__":
     unittest.main()

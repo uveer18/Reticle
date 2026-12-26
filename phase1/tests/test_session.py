@@ -537,6 +537,50 @@ class CaptureSessionIntegrationTests(unittest.TestCase):
         self.assertTrue(seen[0].critical)
         self.assertIn("No Media", seen[0].reason)
 
+    def test_a7ii_init_start_rec_mode_settle_and_mid_session_recovery_preserves_frame_budgets(self) -> None:
+        """Recorded A7 II NotReady->startRecMode->warming IDLE->ready IDLE at init and during mid-session recovery."""
+        from phase1.engine.camera import CameraSnapshot
+
+        clock = FakeClock(0.0)
+        cam = SimulatedCameraLink(clock, snapshot_duration_s=0.05)
+
+        # Init: NotReady -> startRecMode -> IDLE(act=False) -> IDLE(act=True)
+        cam.snapshot_script.append(
+            CameraSnapshot(camera_status="NotReady", available_apis=frozenset({"startRecMode", "getEvent"}))
+        )
+        cam.snapshot_script.append(
+            CameraSnapshot(camera_status="IDLE", available_apis=frozenset({"getEvent", "stopRecMode"}))
+        )
+        cam.snapshot_script.append(ready_snapshot())
+
+        # Frame 1 attempt 1 returns definitive retryable 51; during recovery camera is NotReady -> warms up -> ready!
+        cam.take_script.append(ShutterResponse(outcome=ShutterCallOutcome.DEFINITIVE_RETRYABLE, error_code=51))
+        cam.snapshot_script.append(
+            CameraSnapshot(camera_status="NotReady", available_apis=frozenset({"startRecMode", "getEvent"}))
+        )
+        cam.snapshot_script.append(
+            CameraSnapshot(camera_status="IDLE", available_apis=frozenset({"getEvent", "stopRecMode"}))
+        )
+        cam.snapshot_script.append(ready_snapshot())
+
+        completed = []
+        session = CaptureSession(
+            cam,
+            target_frames=1,
+            mode=SchedulerMode.IMMEDIATE,
+            clock=clock,
+            on_frame_completed=lambda f: completed.append(f),
+        )
+        summary = session.run()
+
+        self.assertEqual(summary.final_state, SessionState.COMPLETED)
+        self.assertEqual(summary.acknowledged, 1)
+        self.assertEqual(summary.recovery_attempts, 1)  # single recovery attempt settled without re-attempting
+        # Frame budget was NOT reset across startRecMode settling: attempt 1 (51) + attempt 2 (ACK) = 2
+        self.assertEqual(completed[0].frame_id, "F0001")
+        self.assertEqual(completed[0].shutter_attempts, 2)
+        self.assertEqual(completed[0].retries, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

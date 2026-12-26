@@ -393,30 +393,16 @@ class RecoveryManager:
         if ok:
             return True, ident, "", None
 
-        # If camera is NotReady after reconnect, attempt startRecMode once then re-verify.
+        # If camera is NotReady after reconnect, attempt startRecMode once then settle
+        # within the same recovery attempt (bounded by both settle timeout and 60s deadline).
         if snap.ok and snap.camera_status == "NotReady":
             remaining = deadline - self._clock.now()
             if remaining <= 0 or (cancel_event is not None and cancel_event.is_set()):
                 return False, ident, "recovery window elapsed before startRecMode", None
             rec_ok, rec_msg = self._camera.ensure_rec_mode(timeout=min(self._policy.status_timeout_s, remaining))
-            if rec_ok:
-                remaining = deadline - self._clock.now()
-                if remaining <= 0 or (cancel_event is not None and cancel_event.is_set()):
-                    return False, ident, "recovery window elapsed after startRecMode", None
-                ok2, snap2 = self._engine.verify_readiness(
-                    reason="recovery readiness after startRecMode",
-                    timeout=min(self._policy.status_timeout_s, remaining),
-                )
-                if self._clock.now() > deadline:
-                    if self._engine.state is EngineState.IDLE:
-                        self._engine.mark_unknown("recovery window elapsed after startRecMode")
-                    return False, ident, "recovery window elapsed after startRecMode", None
-                if snap2.critical_intervention_reason:
-                    return False, ident, snap2.critical_intervention_reason, snap2.critical_intervention_reason
-                if ok2:
-                    return True, ident, "", None
-            else:
+            if not rec_ok:
                 return False, ident, rec_msg, None
+            return self._settle_after_rec_mode(ident, deadline=deadline, cancel_event=cancel_event)
 
         return (
             False,
@@ -424,3 +410,48 @@ class RecoveryManager:
             snap.transport_error or snap.error_message or f"camera not ready (status={snap.camera_status!r})",
             None,
         )
+
+    def _settle_after_rec_mode(
+        self,
+        ident: CameraIdentity,
+        *,
+        deadline: float,
+        cancel_event: threading.Event | None,
+    ) -> tuple[bool, CameraIdentity | None, str, str | None]:
+        """Wait bounded time for camera to expose full shooting APIs after startRecMode.
+
+        Runs inside the current recovery attempt without incrementing attempt
+        counters, resetting frame budgets, or exceeding the 60 s recovery deadline.
+        """
+        settle_deadline = min(deadline, self._clock.now() + self._policy.rec_mode_settle_timeout_s)
+        last_err = "camera not ready after startRecMode"
+
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                return False, ident, "cancelled during startRecMode settle", None
+            now = self._clock.now()
+            remaining_hard = deadline - now
+            if remaining_hard <= 0 or now >= settle_deadline:
+                return False, ident, last_err, None
+
+            ok, snap = self._engine.verify_readiness(
+                reason="recovery readiness after startRecMode",
+                timeout=min(self._policy.status_timeout_s, remaining_hard),
+            )
+            if self._clock.now() > deadline:
+                if self._engine.state is EngineState.IDLE:
+                    self._engine.mark_unknown("recovery window elapsed during startRecMode settle")
+                return False, ident, "recovery window elapsed after startRecMode", None
+            if snap.critical_intervention_reason:
+                return False, ident, snap.critical_intervention_reason, snap.critical_intervention_reason
+            if ok:
+                return True, ident, "", None
+            if not snap.ok:
+                return False, ident, snap.transport_error or snap.error_message or last_err, None
+
+            last_err = f"camera still settling after startRecMode (status={snap.camera_status!r})"
+            now_after = self._clock.now()
+            sleep_s = min(self._policy.rec_mode_settle_interval_s, max(0.0, settle_deadline - now_after))
+            if sleep_s <= 0:
+                return False, ident, last_err, None
+            self._clock.sleep(sleep_s, wake=cancel_event)

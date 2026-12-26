@@ -53,6 +53,10 @@ class Policy:
     await_backoff_cap_s: float = 8.0
     # Timeout for a single readiness (status) read.
     status_timeout_s: float = 10.0
+    # Bounded settle window after startRecMode while the camera finishes
+    # bringing up its full shooting API set (e.g. A7 II NotReady -> IDLE(29) -> IDLE(68)).
+    rec_mode_settle_timeout_s: float = 4.0
+    rec_mode_settle_interval_s: float = 0.4
     # Delay before recovery attempt 1, 2, 3 within one episode.
     recovery_attempt_delays_s: tuple[float, ...] = (0.0, 5.0, 15.0)
     # Maximum rediscovered candidates verified within one recovery attempt.
@@ -83,6 +87,8 @@ class Policy:
             raise ValueError("await backoff must satisfy 0 < initial <= cap")
         if self.await_min_block_s < 0:
             raise ValueError("await_min_block_s must be non-negative")
+        if not 0 < self.rec_mode_settle_interval_s <= self.rec_mode_settle_timeout_s:
+            raise ValueError("rec_mode_settle must satisfy 0 < interval <= timeout")
         if len(self.recovery_attempt_delays_s) < self.recovery_max_attempts:
             raise ValueError("recovery_attempt_delays_s needs one delay per attempt")
         if any(delay < 0 for delay in self.recovery_attempt_delays_s):

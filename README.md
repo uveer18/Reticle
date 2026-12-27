@@ -66,7 +66,7 @@ Planned Phase 3 Android work will apply **DBMS** crash-consistency concepts for 
 
 ## Development Phases
 
-|     Phase     | Scope | Status | Code |
+| .    Phase    . | Scope | Status | Code |
 | --- | --- | --- | --- |
 | **Phase 0** | A7 II API exploration, capability discovery, protocol layer, simulator | Completed | [`dev/phase0`](https://github.com/uveer18/Reticle/tree/dev/phase0) |
 | **Phase 1** | State-machine engine, scheduling, recovery, hardware validation | Completed | [`dev/phase1`](https://github.com/uveer18/Reticle/tree/dev/phase1) |

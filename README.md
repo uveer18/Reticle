@@ -68,8 +68,6 @@ Networking principles guided SSDP discovery, HTTP/JSON-RPC error handling, cappe
 
 ## Validation and Performance
 
-*Historical results from Phases 0–2 (not rerun after consolidation). Hardware and simulator data are separated.*
-
 **Physical Sony A7 II:** **16/16** checks passed (`Smart Remote Control SR/4.30`, API `2.1.4`): **`111.1 ms`** snapshot RTT, **`198.9 ms`** per-frame comm overhead, **`3.586 s`** short RAW (`1/100 s`), **`34.7 s`** for a 30 s shot (LENR off) in **`5`** normal-path API calls, and **`0`** duplicates on a mid-exposure Wi-Fi drop. Multi-hour hardware endurance remains deferred.
 
 **Python benchmarks (simulated):** `dev` contains **230 tests** and **1,000 / 9,999-frame** endurance runs (`0` failed/ambiguous; peak RSS `40.7 / 64.2 MiB`):

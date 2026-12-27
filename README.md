@@ -44,18 +44,11 @@ Sony wire details stay isolated in `protocol/` and `engine/camera.py`. Five stat
 
 **Limits:** `9,999` frames/session; `3` shutter attempts and `20` API requests/frame; `3` recovery attempts in `60 s`; `5` pending immediate requests; `500 ms` readiness freshness; `60 s` readiness timeout. Logical frame counts total `ACKNOWLEDGED`, `FAILED`, and `AMBIGUOUS` outcomes rather than guaranteeing successful captures.
 
-## Applied Computer Science
+## Academic Foundations
 
-| Area | Application |
-| --- | --- |
-| **OOAD & UML** | Requirements, statecharts, sequence diagrams, and behavioral modeling before coding. |
-| **Computer Networks** | SSDP multicast, HTTP/JSON-RPC, link drops, rediscovery, and ambiguous remote calls. |
-| **Operating Systems** | Monotonic clocks, scheduling, thread locks, cancellation, and timeout-bounded blocking I/O. |
-| **OOP** | Encapsulation, composition, protocol-agnostic interfaces, and dependency injection. |
-| **Software Engineering** | Phased delivery, deterministic testing, fault injection, hardware validation, and benchmarking. |
-| **Data Structures & Algorithms** | Bounded queues, capped exponential backoff, and overrun slot-skipping. |
+My B.Tech Information Technology coursework shaped Reticle's design before I wrote the production engine. I used object-oriented analysis and design with UML requirements, statecharts, and sequence diagrams to model capture, scheduling, and recovery behavior upfront, then translated those models into encapsulated, protocol-agnostic interfaces.
 
-Planned Phase 3 Android work will apply **DBMS** crash-consistency concepts for durable session state and release signing for application authenticity; neither is implemented yet.
+Networking principles guided SSDP discovery, HTTP/JSON-RPC error handling, and bounded recovery across Wi-Fi drops. Operating systems concepts informed monotonic deadline scheduling, transaction locks, cancellation signaling, and timeout-bounded I/O. Bounded queues, capped exponential backoff, incremental phased delivery, deterministic testing, and hardware validation kept the system predictable and verifiable.
 
 ## Engineering Challenges
 

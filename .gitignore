@@ -1,8 +1,6 @@
-# Phase 0 run evidence is machine-specific; keep the schema, drop the data.
+# Session traces, summaries, and local runtime artifacts
 artifacts/
 __pycache__/
 *.pyc
-*.class
-phase2/java/build/
 .venv/
 venv/

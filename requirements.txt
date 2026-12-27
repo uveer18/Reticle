@@ -1,0 +1,3 @@
+# Reticle keeps a single third-party runtime dependency so it operates reliably
+# on an offline Sony DIRECT- Wi-Fi link with no internet access.
+requests>=2.31

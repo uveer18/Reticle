@@ -48,7 +48,7 @@ Sony wire details stay isolated in `protocol/` and `engine/camera.py`. Five stat
 
 My B.Tech Information Technology coursework shaped Reticle's design before I wrote the production engine. I used object-oriented analysis and design with UML requirements, statecharts, and sequence diagrams to model capture, scheduling, and recovery behavior upfront, then translated those models into encapsulated, protocol-agnostic interfaces.
 
-Networking principles guided SSDP discovery, HTTP/JSON-RPC error handling, and bounded recovery across Wi-Fi drops. Operating systems concepts informed monotonic deadline scheduling, transaction locks, cancellation signaling, and timeout-bounded I/O. Bounded queues, capped exponential backoff, incremental phased delivery, deterministic testing, and hardware validation kept the system predictable and verifiable.
+Networking principles guided SSDP discovery, HTTP/JSON-RPC error handling, capped exponential backoff and bounded recovery across Wi-Fi drops. Operating systems concepts informed monotonic deadline scheduling, thread synchronization, capture locks, and timeout-bounded I/O. Software principles lead to incremental phased delivery, deterministic testing, and hardware validation which kept the system predictable and verifiable.
 
 ## Engineering Challenges
 

@@ -21,10 +21,10 @@ from phase1.engine.camera import (
     classify_shutter_rpc,
     parse_descriptor_device_ids,
 )
-from phase2.phase2a.metrics import compute_stats
-from phase2.phase2a.sim_server import build_a7ii_event_result, build_descriptor_xml
+from phase2.metrics import compute_stats
+from phase2.sim_server import build_a7ii_event_result, build_descriptor_xml
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
+REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 def run_protocol_serialization_benchmarks(
@@ -43,7 +43,7 @@ def run_protocol_serialization_benchmarks(
             shutter_speed="1/100",
         ),
     }
-    event_json_str = json.dumps(event_payload)
+    event_json_str = json.dumps(event_payload, separators=(",", ":"))
     event_result_list = event_payload["result"]
     rpc_req_body = {"method": "getEvent", "params": [False], "id": 42, "version": "1.3"}
     descriptor_xml = build_descriptor_xml(8080)
@@ -116,7 +116,7 @@ def run_startup_latency_benchmark(
             [
                 sys.executable,
                 "-m",
-                "phase2.phase2a.worker",
+                "phase2.worker",
                 "--startup-probe",
                 "--endpoint",
                 endpoint,

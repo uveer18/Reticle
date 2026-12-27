@@ -1,7 +1,7 @@
 """Isolated Reticle benchmark worker subprocess.
 
 Each independent benchmark run executes inside a fresh OS process via:
-    python -m phase2a.worker --workload-json <path> --endpoint <url> ...
+    python -m phase2.worker --workload-json <path> --endpoint <url> ...
 
 This ensures:
 * Clean Python heap, RSS, PeakRSS, and process CPU accounting per run.
@@ -24,7 +24,7 @@ from typing import Any
 # Measure import time right at process entry for --startup-probe.
 _T_WORKER_ENTRY_NS = time.perf_counter_ns()
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
+REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
@@ -32,15 +32,15 @@ from phase1.engine.policy import Policy  # noqa: E402
 from phase1.engine.recovery import UserDecision  # noqa: E402
 from phase1.engine.scheduler import SchedulerMode  # noqa: E402
 from phase1.engine.session import CaptureSession  # noqa: E402
-from phase2.phase2a.instrumentation import (  # noqa: E402
+from phase2.instrumentation import (  # noqa: E402
     InProcessBenchmarkCameraLink,
     TimedCameraLink,
     TimedClock,
     make_http_camera_link,
 )
-from phase2.phase2a.metrics import InMemoryMetricsSink, compute_stats  # noqa: E402
-from phase2.phase2a.sysinfo import sample_process  # noqa: E402
-from phase2.phase2a.workloads import WorkloadSpec  # noqa: E402
+from phase2.metrics import InMemoryMetricsSink, compute_stats  # noqa: E402
+from phase2.sysinfo import sample_process  # noqa: E402
+from phase2.workloads import WorkloadSpec  # noqa: E402
 
 _T_IMPORTS_DONE_NS = time.perf_counter_ns()
 

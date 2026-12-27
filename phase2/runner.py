@@ -1,9 +1,9 @@
 """Phase 2A benchmark suite orchestrator, CSV/JSON exporter, and Markdown report generator.
 
 Usage:
-    python -m phase2.phase2a.runner
-    python -m phase2.phase2a.runner --only W01,W02,W05
-    python -m phase2.phase2a.runner --publish-doc
+    python -m phase2.runner
+    python -m phase2.runner --only W01,W02,W05
+    python -m phase2.runner --publish-doc
 """
 
 from __future__ import annotations
@@ -22,7 +22,7 @@ from typing import Any
 
 import requests
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
+REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
@@ -30,20 +30,20 @@ from phase1.engine.scheduler import SchedulerMode  # noqa: E402
 from phase1.engine.session import CaptureSession  # noqa: E402
 from phase1.engine.state import MemoryTrace, SessionState  # noqa: E402
 from phase1.tests.support import FakeClock, SimulatedCameraLink  # noqa: E402
-from phase2.phase2a.metrics import METRIC_CATALOG, compute_stats  # noqa: E402
-from phase2.phase2a.microbench import (  # noqa: E402
+from phase2.metrics import METRIC_CATALOG, compute_stats  # noqa: E402
+from phase2.microbench import (  # noqa: E402
     run_protocol_serialization_benchmarks,
     run_startup_latency_benchmark,
 )
-from phase2.phase2a.sysinfo import collect_environment  # noqa: E402
-from phase2.phase2a.workloads import WorkloadSpec, default_workloads  # noqa: E402
+from phase2.sysinfo import collect_environment  # noqa: E402
+from phase2.workloads import WorkloadSpec, default_workloads  # noqa: E402
 
 
 # ------------------------------------------------------- simulator lifecycle
 
 
 class SimulatorProcess:
-    """Manages the standalone ``phase2a.sim_server`` OS process."""
+    """Manages the standalone ``phase2.sim_server`` OS process."""
 
     def __init__(self) -> None:
         self._proc: subprocess.Popen[str] | None = None
@@ -54,7 +54,7 @@ class SimulatorProcess:
 
     def start(self) -> None:
         self._proc = subprocess.Popen(
-            [sys.executable, "-m", "phase2.phase2a.sim_server", "--port", "0"],
+            [sys.executable, "-m", "phase2.sim_server", "--port", "0"],
             cwd=str(REPO_ROOT),
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -113,7 +113,7 @@ class ContentionProcess:
         if self._workers <= 0:
             return
         self._proc = subprocess.Popen(
-            [sys.executable, "-m", "phase2.phase2a.contention", "--workers", str(self._workers)],
+            [sys.executable, "-m", "phase2.contention", "--workers", str(self._workers)],
             cwd=str(REPO_ROOT),
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -212,7 +212,7 @@ def _run_worker_once(
         [
             sys.executable,
             "-m",
-            "phase2.phase2a.worker",
+            "phase2.worker",
             "--workload-json",
             str(spec_path),
             "--endpoint",
@@ -422,15 +422,15 @@ def render_markdown_report(results: dict[str, Any]) -> str:
         "",
         "## 2. Methodology & Time Separation",
         "",
-        "- **Process isolation**: The Sony ScalarWebAPI benchmark simulator (`phase2.phase2a.sim_server`) runs in its own OS process with HTTP/1.1 keep-alive and reports independent CPU time and OS Working Set (RSS / Peak RSS) via `/_bench/stats`. Every Reticle benchmark run executes in a fresh isolated subprocess (`phase2.phase2a.worker`) so startup, warm-up, CPU, and memory growth are uncontaminated.",
+        "- **Process isolation**: The Sony ScalarWebAPI benchmark simulator (`phase2.sim_server`) runs in its own OS process with HTTP/1.1 keep-alive and reports independent CPU time and OS Working Set (RSS / Peak RSS) via `/_bench/stats`. Every Reticle benchmark run executes in a fresh isolated subprocess (`phase2.worker`) so startup, warm-up, CPU, and memory growth are uncontaminated.",
         "- **Strict time separation (Requirement 5)**: Every logical frame is decomposed into four disjoint components:",
         "  1. **Engine compute** (`engine_compute_ms` wall & `engine_cpu_ms` CPU): Phase 1 state machines, scheduler, frame budget accounting, and orchestration.",
         "  2. **Network communication** (`network_comm_ms`): client-observed HTTP/socket round-trip time (excluding simulated camera exposure/saving via simulator response headers).",
         "  3. **Camera processing** (`camera_processing_ms`): simulated shutter exposure + RAW processing + saving.",
         "  4. **Intentional waiting** (`intentional_wait_ms`): scheduler interval waits, `WAITING_READY` backoff, and recovery backoff.",
         "- **Warm-up vs. measured runs**: Each workload executes warm-up run(s) separately before independent measured runs. Reported percentiles (`p50 / p95 / p99 / max (mean ± stdev)`) pool steady-state samples across measured runs.",
-        "- **Cross-language comparability (Requirement 10)**: All workloads are exported to `workloads.json` and run against `phase2.phase2a.sim_server` using standard HTTP/JSON-RPC + `/_bench/*` control endpoints, enabling an identical future Java benchmark harness.",
-        "- **Prometheus readiness**: Metrics follow Prometheus naming/label conventions via an external `MetricsSink` (`phase2/phase2a/metrics.py`) with zero instrumentation inside `phase1/engine/`.",
+        "- **Cross-language comparability (Requirement 10)**: All workloads are exported to `workloads.json` and run against `phase2.sim_server` using standard HTTP/JSON-RPC + `/_bench/*` control endpoints, enabling an identical future Java benchmark harness.",
+        "- **Prometheus readiness**: Metrics follow Prometheus naming/label conventions via an external `MetricsSink` (`phase2/metrics.py`) with zero instrumentation inside `phase1/engine/`.",
         "",
         "## 3. Protocol Serialization Overhead (Micro-Benchmark)",
         "",
@@ -634,7 +634,7 @@ def render_markdown_report(results: dict[str, Any]) -> str:
         "- Simulated loopback HTTP (`127.0.0.1`) exercises the real `requests`/`urllib3` stack and OS sockets, but does not replicate 2.4 GHz Wi-Fi packet loss, radio retries, or A7 II thermal/SD-card write variance.",
         "- Windows kernel timer granularity (~15.625 ms default tick unless raised via `timeBeginPeriod`) sets a floor on `threading.Event.wait` scheduler jitter for both Python and Java on Windows, and quantizes per-frame `time.process_time_ns()` (`GetProcessTimes`) into 15.625 ms increments (making run-level CPU totals and per-frame `perf_counter_ns` `engine_compute_ms` the reliable high-resolution indicators).",
         "- `tracemalloc` and the worker's in-memory `frame_samples` / `InMemoryMetricsSink` buffers live inside the worker process and account for most of the ~9 MiB Python heap / ~26 MiB RSS growth across 9,999 frames (not an unbounded leak in `CaptureSession`); Python's true un-instrumented memory and CPU footprint is equal to or lower than reported here.",
-        "- Prometheus exposition is not implemented yet; `phase2/phase2a/metrics.py` defines the metric catalog (`"
+        "- Prometheus exposition is not implemented yet; `phase2/metrics.py` defines the metric catalog (`"
         + str(len(METRIC_CATALOG))
         + "` metrics) and `MetricsSink` interface for future integration.",
         "",
@@ -650,7 +650,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--only", default="", help="comma-separated workload ID prefixes (e.g. W01,W02)")
     parser.add_argument("--skip-microbench", action="store_true")
     parser.add_argument("--skip-virtual-clock", action="store_true")
-    parser.add_argument("--publish-doc", action="store_true", help="write Markdown baseline report to docs/benchmarks/phase2a-python-baseline.md")
+    parser.add_argument("--publish-doc", action="store_true", help="write Markdown baseline report to docs/benchmarks/phase2-python-baseline.md")
     args = parser.parse_args(argv)
 
     all_workloads = default_workloads()
@@ -661,7 +661,7 @@ def main(argv: list[str] | None = None) -> int:
         selected = all_workloads
 
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-    out_dir = REPO_ROOT / "artifacts" / f"phase2a-{stamp}"
+    out_dir = REPO_ROOT / "artifacts" / f"phase2-{stamp}"
     out_dir.mkdir(parents=True, exist_ok=True)
 
     env = collect_environment()
@@ -680,7 +680,7 @@ def main(argv: list[str] | None = None) -> int:
     print(f"Standalone simulator process started (pid={sim.pid}, endpoint={sim.endpoint})", flush=True)
 
     results: dict[str, Any] = {
-        "schema": "reticle.phase2a.benchmark/1",
+        "schema": "reticle.phase2.benchmark/1",
         "environment": env,
         "metric_catalog": [
             {"name": m.name, "kind": m.kind, "unit": m.unit, "help": m.help, "labels": list(m.labels)}
@@ -772,7 +772,7 @@ def main(argv: list[str] | None = None) -> int:
     (out_dir / "report.md").write_text(report_md, encoding="utf-8")
 
     if args.publish_doc:
-        doc_path = REPO_ROOT / "docs" / "benchmarks" / "phase2a-python-baseline.md"
+        doc_path = REPO_ROOT / "docs" / "benchmarks" / "phase2-python-baseline.md"
         doc_path.parent.mkdir(parents=True, exist_ok=True)
         doc_path.write_text(report_md, encoding="utf-8")
         print(f"\nPublished baseline report -> {doc_path}", flush=True)

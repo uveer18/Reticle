@@ -26,9 +26,9 @@ from phase1.engine.camera import (
     SonyCameraLink,
 )
 from phase1.engine.clock import MonotonicClock
-from phase2.phase2a.metrics import MetricsSink, NullMetricsSink
-from phase2.phase2a.sim_server import A7II_AVAILABLE_APIS, BENCH_UDN
-from phase2.phase2a.workloads import SimProfile
+from phase2.metrics import MetricsSink, NullMetricsSink
+from phase2.sim_server import A7II_AVAILABLE_APIS, BENCH_UDN
+from phase2.workloads import SimProfile
 
 
 class HeaderCapturingSession(requests.Session):

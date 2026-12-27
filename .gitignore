@@ -2,5 +2,7 @@
 artifacts/
 __pycache__/
 *.pyc
+*.class
+phase2/java/build/
 .venv/
 venv/

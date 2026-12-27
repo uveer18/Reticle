@@ -1,19 +1,29 @@
-"""Deterministic unit and integration tests for the Phase 2A benchmark suite."""
+"""Deterministic unit and integration tests for the Phase 2 benchmark & comparison suite."""
 
 from __future__ import annotations
 
 import json
+import tempfile
 import unittest
+from pathlib import Path
 
 import requests
 
-from phase2.phase2a.instrumentation import InProcessBenchmarkCameraLink, TimedCameraLink, TimedClock
-from phase2.phase2a.metrics import METRIC_CATALOG, InMemoryMetricsSink, compute_stats, percentile
-from phase2.phase2a.microbench import run_protocol_serialization_benchmarks
-from phase2.phase2a.runner import SimulatorProcess
-from phase2.phase2a.sysinfo import collect_environment, sample_process
-from phase2.phase2a.worker import execute_workload
-from phase2.phase2a.workloads import SimProfile, WorkloadSpec, default_workloads
+from phase2.compare import (
+    compile_java_harness,
+    compute_delta,
+    practical_significance_pct,
+    run_java_microbench,
+    run_java_startup_latency_benchmark,
+    run_java_worker_once,
+)
+from phase2.instrumentation import InProcessBenchmarkCameraLink, TimedCameraLink, TimedClock
+from phase2.metrics import METRIC_CATALOG, InMemoryMetricsSink, compute_stats, percentile
+from phase2.microbench import run_protocol_serialization_benchmarks
+from phase2.runner import SimulatorProcess
+from phase2.sysinfo import collect_environment, sample_process
+from phase2.worker import execute_workload
+from phase2.workloads import SimProfile, WorkloadSpec, default_workloads
 
 
 class MetricsAndStatsTests(unittest.TestCase):
@@ -185,6 +195,158 @@ class SimulatorAndWorkerIntegrationTests(unittest.TestCase):
         self.assertEqual(out["outcomes"]["acknowledged"], 20)
         self.assertEqual(out["timing_breakdown_s"]["camera_processing_s"], 0.0)
         self.assertEqual(out["timing_breakdown_s"]["intentional_wait_s"], 0.0)
+
+
+class JavaHarnessAndComparisonTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.build_dir = compile_java_harness()
+
+    def setUp(self) -> None:
+        self.sim = SimulatorProcess()
+        self.sim.start()
+
+    def tearDown(self) -> None:
+        self.sim.stop()
+
+    def test_comparison_delta_and_practical_significance(self) -> None:
+        d = compute_delta(4.0, 1.0, decimals=3)
+        self.assertEqual(d["abs_diff"], -3.0)
+        self.assertEqual(d["pct_diff"], -75.0)
+        self.assertEqual(d["speedup_py_over_java"], 4.0)
+
+        d_none = compute_delta(None, 2.0)
+        self.assertIsNone(d_none["abs_diff"])
+
+        ps = practical_significance_pct(-3.586)
+        self.assertAlmostEqual(ps["pct_of_short_raw_capture"], 0.1, places=3)
+        self.assertLess(ps["pct_of_30s_capture"], 0.02)
+
+    def test_java_microbench_payload_parity(self) -> None:
+        py_res = run_protocol_serialization_benchmarks(warmup_iters=10, measured_iters=50)
+        jv_res = run_java_microbench(build_dir=self.build_dir, warmup_iters=50, measured_iters=50)
+        self.assertEqual(py_res["event_payload_bytes"], jv_res["event_payload_bytes"])
+        self.assertEqual(py_res["descriptor_xml_bytes"], jv_res["descriptor_xml_bytes"])
+        self.assertEqual(set(py_res["operations_ms"].keys()), set(jv_res["operations_ms"].keys()))
+        self.assertEqual(set(py_res["operations_ms"].keys()), set(jv_res["cold_operations_ms"].keys()))
+
+    def test_java_startup_probe_and_os_rss(self) -> None:
+        self.sim.configure(SimProfile().as_dict())
+        res = run_java_startup_latency_benchmark(
+            self.sim.endpoint,
+            self.sim.descriptor_url,
+            build_dir=self.build_dir,
+            warmup_runs=0,
+            measured_runs=2,
+        )
+        self.assertEqual(len(res["runs"]), 2)
+        self.assertGreater(res["total_cold_startup_ms"]["p50"], 0.0)
+        self.assertGreater(res["runs"][0]["worker_peak_rss_mib"], 0.0)
+
+    def test_java_and_python_http_disconnect_recovery_equivalence(self) -> None:
+        spec = WorkloadSpec(
+            workload_id="TEST-java-disconnect",
+            title="Mini disconnect recovery equivalence",
+            category="recovery",
+            transport="http",
+            mode="INTERVAL",
+            target_frames=6,
+            interval_s=0.04,
+            sim=SimProfile(
+                network_latency_ms=2.0,
+                exposure_ms=5.0,
+                processing_ms=5.0,
+                disconnect_every_n_frames=3,
+                disconnect_duration_ms=40.0,
+            ),
+            warmup_runs=0,
+            measured_runs=1,
+            recovery_attempt_delays_s=(0.0, 0.06, 0.12),
+            memory_sample_every=3,
+        )
+        self.sim.configure(spec.sim.as_dict())
+        py_out = execute_workload(spec, endpoint=self.sim.endpoint, descriptor_url=self.sim.descriptor_url)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            jv_out, sim_stats = run_java_worker_once(
+                spec,
+                self.sim,
+                tmp_dir=Path(tmp),
+                build_dir=self.build_dir,
+                in_jvm_warmup_frames=10,
+            )
+
+        self.assertEqual(py_out["final_state"], "COMPLETED")
+        self.assertEqual(jv_out["final_state"], "COMPLETED")
+        self.assertEqual(jv_out["outcomes"]["acknowledged"], 6)
+        self.assertGreaterEqual(jv_out["recovery"]["successful"], 1)
+        self.assertGreater(jv_out["timing_breakdown_s"]["camera_processing_s"], 0.0)
+        self.assertGreater(jv_out["timing_breakdown_s"]["network_comm_s"], 0.0)
+        self.assertGreater(jv_out["timing_breakdown_s"]["intentional_wait_s"], 0.0)
+        self.assertGreater(jv_out["reticle_process"]["peak_rss_mib"], 0.0)
+        self.assertIsNotNone(sim_stats)
+        assert sim_stats is not None
+        self.assertEqual(sim_stats["shots"], 6)
+
+    def test_java_in_process_rpc_count_parity_and_cancellation(self) -> None:
+        spec_inproc = WorkloadSpec(
+            workload_id="TEST-java-inproc",
+            title="Mini Java in-process",
+            category="endurance",
+            transport="in_process",
+            mode="IMMEDIATE",
+            target_frames=20,
+            sim=SimProfile(),
+            warmup_runs=0,
+            measured_runs=1,
+            memory_sample_every=10,
+        )
+        py_out = execute_workload(spec_inproc, endpoint="", descriptor_url="")
+        with tempfile.TemporaryDirectory() as tmp:
+            jv_out, _ = run_java_worker_once(
+                spec_inproc,
+                self.sim,
+                tmp_dir=Path(tmp),
+                build_dir=self.build_dir,
+                in_jvm_warmup_frames=20,
+            )
+        self.assertEqual(jv_out["final_state"], "COMPLETED")
+        self.assertEqual(jv_out["outcomes"]["acknowledged"], 20)
+        self.assertEqual(jv_out["total_api_requests"], py_out["total_api_requests"])
+        self.assertEqual(jv_out["timing_breakdown_s"]["camera_processing_s"], 0.0)
+        self.assertEqual(jv_out["timing_breakdown_s"]["intentional_wait_s"], 0.0)
+
+        spec_cancel = WorkloadSpec(
+            workload_id="TEST-java-cancel-exp",
+            title="Mini Java cancel during 40403 exposure",
+            category="cancellation",
+            transport="http",
+            mode="INTERVAL",
+            target_frames=5,
+            interval_s=5.0,
+            sim=SimProfile(
+                network_latency_ms=2.0,
+                exposure_ms=150.0,
+                processing_ms=20.0,
+                use_long_exposure_40403=True,
+                shutter_speed='1"',
+            ),
+            warmup_runs=0,
+            measured_runs=1,
+            cancel_mode="during_exposure",
+            cancel_delay_ms=40.0,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            jv_cancel, _ = run_java_worker_once(
+                spec_cancel,
+                self.sim,
+                tmp_dir=Path(tmp),
+                build_dir=self.build_dir,
+                in_jvm_warmup_frames=5,
+            )
+        self.assertEqual(jv_cancel["final_state"], "TERMINATED")
+        self.assertIsNotNone(jv_cancel["cancellation"]["cancel_latency_ms"])
+        self.assertLess(jv_cancel["cancellation"]["cancel_latency_ms"], 1000.0)
 
 
 if __name__ == "__main__":

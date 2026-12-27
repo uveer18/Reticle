@@ -1,6 +1,6 @@
 """Standalone HTTP/1.1 Sony ScalarWebAPI benchmark simulator process.
 
-Runs as an independent OS process (``python -m phase2a.sim_server --port 0``)
+Runs as an independent OS process (``python -m phase2.sim_server --port 0``)
 so that:
 * Simulator CPU time and RSS/PeakRSS are measured completely independently from
   the Reticle process (Requirement 7).
@@ -22,12 +22,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
+REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from phase2.phase2a.sysinfo import sample_process  # noqa: E402
-from phase2.phase2a.workloads import SimProfile  # noqa: E402
+from phase2.sysinfo import sample_process  # noqa: E402
+from phase2.workloads import SimProfile  # noqa: E402
 
 # Realistic 68-API Sony A7 II availableApiList matching measured hardware traces.
 A7II_AVAILABLE_APIS: list[str] = [

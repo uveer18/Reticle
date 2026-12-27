@@ -20,7 +20,7 @@ from typing import Any
 
 import requests
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
+REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 # ----------------------------------------------------------- process memory
@@ -94,6 +94,22 @@ class ProcessSample:
             "cpu_time_s": round(self.cpu_time_s, 6),
             "monotonic_s": round(self.monotonic_s, 6),
         }
+
+
+def sample_process_handle(handle: int) -> tuple[int, int]:
+    """Read OS (WorkingSetSize, PeakWorkingSetSize) bytes for an open Win32 process handle.
+
+    Works on both running and recently-exited child processes as long as the
+    process handle has not yet been closed, enabling identical OS RSS/PeakRSS
+    accounting across Python and Java subprocesses.
+    """
+    if sys.platform != "win32" or not handle:
+        return 0, 0
+    counters = _PROCESS_MEMORY_COUNTERS()
+    counters.cb = ctypes.sizeof(_PROCESS_MEMORY_COUNTERS)
+    if _GetProcessMemoryInfo(wintypes.HANDLE(handle), ctypes.byref(counters), counters.cb):
+        return int(counters.WorkingSetSize), int(counters.PeakWorkingSetSize)
+    return 0, 0
 
 
 def sample_process() -> ProcessSample:
@@ -184,9 +200,32 @@ def _git_info() -> dict[str, Any]:
     }
 
 
+def _java_info() -> dict[str, str | None]:
+    def _run_ver(exe: str) -> str | None:
+        try:
+            proc = subprocess.run(
+                [exe, "-version"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            out = (proc.stdout + "\n" + proc.stderr).strip()
+            lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
+            return " | ".join(lines[:3]) if lines else None
+        except Exception:  # noqa: BLE001
+            return None
+
+    return {
+        "java_version": _run_ver("java"),
+        "javac_version": _run_ver("javac"),
+    }
+
+
 def collect_environment() -> dict[str, Any]:
     """Capture hardware, OS, runtime, and Git metadata for reproducibility (Req 8)."""
     ram_bytes = _total_ram_bytes()
+    java_meta = _java_info()
     return {
         "timestamp_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "hostname": platform.node(),
@@ -209,6 +248,8 @@ def collect_environment() -> dict[str, Any]:
             "python_full": sys.version.splitlines()[0],
             "executable": sys.executable,
             "requests_version": requests.__version__,
+            "java_version": java_meta["java_version"],
+            "javac_version": java_meta["javac_version"],
         },
         "git": _git_info(),
     }

@@ -2,11 +2,6 @@
 
 Fault-tolerant wireless remote capture and intervalometer for the Sony A7 II (`ILCE-7M2`), designed for astrophotography and built around five explicit state machines.
 
-> [!TIP]
-> **Reticle is now available on Android.** The first public release candidate, [v0.9.0-rc.1](https://github.com/uveer18/reticle-app/releases/tag/v0.9.0-rc.1), includes a native Android interface powered by the Python engine in this repository.
->
-> [Download the Android APK](https://github.com/uveer18/reticle-app/releases/tag/v0.9.0-rc.1) · [Android app source and documentation](https://github.com/uveer18/reticle-app)
-
 ## Repository overview
 
 Reticle spans two repositories that share a single capture engine.
@@ -16,7 +11,7 @@ Reticle spans two repositories that share a single capture engine.
 | **[Reticle](https://github.com/uveer18/Reticle)** (this repository) | Core Python engine, Sony camera protocol, state-machine architecture, hardware validation, desktop CLI, and performance benchmarks. |
 | **[reticle-app](https://github.com/uveer18/reticle-app)** | Kotlin and Jetpack Compose Android application, embedding the Python engine through Chaquopy with native lifecycle, networking, and notification integration. |
 
-The Android application pins this engine as a Git submodule. Capture orchestration, scheduling, and recovery remain in the shared Python implementation.
+The Android application pins this engine as a Git submodule; capture orchestration, scheduling, and recovery remain in the shared Python implementation. The first public Android release candidate, [v0.9.0-rc.1](https://github.com/uveer18/reticle-app/releases/tag/v0.9.0-rc.1), is available as a signed APK.
 
 ## Motivation
 
